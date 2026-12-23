@@ -1,0 +1,484 @@
+/**
+ * ShiftMate Stage 1 — Google Apps Script backend (bound to the client's Google Sheet).
+ *
+ * Tabs (created by ShiftMate › Set up sheets):
+ *   Employees      the owner adds staff here: ID, name, 4-digit PIN, active, manager
+ *   Time log       one row per tap from the tablet; managers fix or add times here
+ *   Settings       shop name, report email(s), Drive folder, offline alert
+ *   Reports        ledger of reports sent (so each week is sent exactly once)
+ *   Audit          every manager edit to the Time log
+ *   Tablet status  last heartbeat from each tablet
+ *
+ * Web app (Deploy › Web app, Execute as: Me, Who has access: Anyone):
+ *   GET  ?key=…&op=bootstrap   employees (PINs hashed), shop name, today's taps
+ *   POST {key, device, events[], status{}}   store taps (deduplicated) + heartbeat
+ *
+ * Timer (installed by setup): tick() every 15 min sends the weekly report after Sunday 10 pm,
+ * an updated report the next morning if data changed, and offline alerts.
+ */
+var TZ = 'Pacific/Auckland';
+var SEND_HOUR = 22;          // Sunday 10 pm
+var UPDATE_HOUR = 7;         // updated report: next morning from 7 am
+var ALERT_HOURS = [7, 19];   // only send tablet-offline alerts between 7 am and 7 pm
+var T = { emp: 'Employees', log: 'Time log', set: 'Settings', rep: 'Reports', aud: 'Audit', tab: 'Tablet status' };
+var LOG_HEAD = ['event_id', 'Employee ID', 'Employee', 'Action', 'Time', 'Received', 'Device',
+                'Edited by', 'Edited at', 'Original value', 'Note'];
+var COL = { id: 1, emp: 2, name: 3, action: 4, time: 5, received: 6, device: 7, by: 8, at: 9, orig: 10, note: 11 };
+
+// ====================================================================== setup & menu
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('ShiftMate')
+    .addItem('Set up / repair sheets and timers', 'setup')
+    .addItem('Show tablet connection details', 'showConnection')
+    .addSeparator()
+    .addItem('Send a TEST report for this week now', 'sendTestReport')
+    .addItem('Resend last week\'s report', 'resendLastWeek')
+    .addToUi();
+}
+
+function setup() {
+  var ss = SpreadsheetApp.getActive();
+  ss.setSpreadsheetTimeZone(TZ);
+  var mk = function (name, head) {
+    var sh = ss.getSheetByName(name) || ss.insertSheet(name);
+    if (sh.getLastRow() === 0) sh.appendRow(head);
+    sh.getRange(1, 1, 1, head.length).setFontWeight('bold').setBackground('#16181D').setFontColor('#FFFFFF');
+    sh.setFrozenRows(1);
+    return sh;
+  };
+  var emp = mk(T.emp, ['Employee ID', 'Name', 'PIN (4 digits)', 'Active', 'Manager']);
+  emp.getRange('C:C').setNumberFormat('@');                       // keep leading zeros in PINs
+  if (emp.getLastRow() === 1) {
+    emp.appendRow(['E001', 'Example Person (replace me)', '1234', true, true]);
+  }
+  emp.getRange(2, 4, 50, 2).insertCheckboxes();   // 50 staff rows; not the whole sheet (that would make getLastRow() ~1000)
+  emp.setColumnWidths(1, 5, 140);
+
+  var log = mk(T.log, LOG_HEAD);
+  log.getRange('E:F').setNumberFormat('ddd d mmm yyyy h:mm am/pm');
+  log.getRange('I:I').setNumberFormat('ddd d mmm yyyy h:mm am/pm');
+  log.getRange(2, COL.action, log.getMaxRows() - 1, 1).setDataValidation(
+    SpreadsheetApp.newDataValidation().requireValueInList(['in', 'break_start', 'break_end', 'no_break', 'out'], true).build());
+  log.setColumnWidth(1, 120); log.setColumnWidths(5, 2, 190); log.setColumnWidth(9, 190); log.setColumnWidth(11, 240);
+
+  var set = mk(T.set, ['Setting', 'Value', 'Help']);
+  var defaults = [
+    ['Shop name', '[SHOP NAME]', 'Shown at the top of the report.'],
+    ['Report email(s)', Session.getEffectiveUser().getEmail(), 'Where the weekly report is sent. Separate several with commas.'],
+    ['Drive folder', 'ShiftMate weekly reports', 'Google Drive folder for the report copies (created if missing).'],
+    ['Tablet offline alert (hours)', 2, 'Email if the tablet has not been in touch for this long (7 am–7 pm only).'],
+    ['Report schedule', 'Every Sunday 10:00 pm (Mon–Sun week)', 'Fixed.'],
+  ];
+  var have = set.getRange(1, 1, set.getLastRow(), 1).getValues().map(function (r) { return r[0]; });
+  defaults.forEach(function (d) { if (have.indexOf(d[0]) < 0) set.appendRow(d); });
+  set.setColumnWidths(1, 1, 220); set.setColumnWidths(2, 1, 300); set.setColumnWidths(3, 1, 420);
+
+  mk(T.rep, ['Week (Mon)', 'Version', 'Status', 'At', 'Sent to', 'Drive file', 'Error']);
+  mk(T.aud, ['Changed at', 'event_id', 'Employee ID', 'Field', 'Old value', 'New value', 'Changed by']);
+  mk(T.tab, ['Device', 'Last seen', 'Waiting to send', 'Oldest waiting', 'Storage protected', 'App version', 'Alerted for']);
+  ['Sheet1'].forEach(function (n) { var s = ss.getSheetByName(n); if (s && ss.getSheets().length > 1 && s.getLastRow() === 0) ss.deleteSheet(s); });
+
+  var props = PropertiesService.getScriptProperties();
+  if (!props.getProperty('FIRST_WEEK')) {          // never send reports for weeks before ShiftMate was installed
+    configure_();
+    props.setProperty('FIRST_WEEK', SM.weekKeyOf(new Date()));
+  }
+  if (!props.getProperty('PAIRING_KEY')) {
+    props.setProperty('PAIRING_KEY', String(Math.floor(10000000 + Math.random() * 89999999)));
+  }
+  // timers: remove ours, then add them once
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (['tick', 'onEditInstalled'].indexOf(t.getHandlerFunction()) >= 0) ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger('tick').timeBased().everyMinutes(15).create();
+  ScriptApp.newTrigger('onEditInstalled').forSpreadsheet(ss).onEdit().create();
+
+  try {
+    SpreadsheetApp.getUi().alert('ShiftMate is set up.\n\nNext: Deploy › New deployment › Web app (Execute as: Me, Who has access: Anyone), then ShiftMate › Show tablet connection details.');
+  } catch (e) { /* run from the editor */ }
+  Logger.log('Pairing key: ' + props.getProperty('PAIRING_KEY'));
+}
+
+function showConnection() {
+  var url = ScriptApp.getService().getUrl() || '(not deployed yet — Deploy › New deployment › Web app)';
+  SpreadsheetApp.getUi().alert('Tablet connection\n\nWeb app link:\n' + url +
+    '\n\nPairing key: ' + PropertiesService.getScriptProperties().getProperty('PAIRING_KEY'));
+}
+
+// ====================================================================== helpers
+function configure_() {
+  SM.setLocalParts(function (d) {
+    var p = Utilities.formatDate(d, TZ, 'yyyy-MM-dd|u|H|m').split('|');
+    return { date: p[0], dow: +p[1], hh: +p[2], mm: +p[3] };
+  });
+}
+function sheet_(name) { return SpreadsheetApp.getActive().getSheetByName(name); }
+/** First row with nothing in column A (checkbox columns don't count). */
+function firstEmptyRow_(sh) {
+  var a = sh.getRange(1, 1, sh.getMaxRows(), 1).getValues();
+  for (var i = a.length - 1; i >= 0; i--) if (String(a[i][0]).trim()) return i + 2;
+  return 1;
+}
+function json_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
+function keyOk_(k) { return !!k && k === PropertiesService.getScriptProperties().getProperty('PAIRING_KEY'); }
+
+function settings_() {
+  var rows = sheet_(T.set).getDataRange().getValues();
+  var s = {};
+  rows.slice(1).forEach(function (r) { s[r[0]] = r[1]; });
+  return {
+    shopName: String(s['Shop name'] || 'Shop'),
+    emails: String(s['Report email(s)'] || '').split(',').map(function (x) { return x.trim(); }).filter(String),
+    folder: String(s['Drive folder'] || 'ShiftMate weekly reports'),
+    offlineHours: Number(s['Tablet offline alert (hours)']) || 2,
+  };
+}
+
+function employees_() {
+  return sheet_(T.emp).getDataRange().getValues().slice(1)
+    .filter(function (r) { return String(r[0]).trim(); })
+    .map(function (r) {
+      var pin = String(r[2]).trim();
+      if (/^\d{1,3}$/.test(pin)) pin = ('000' + pin).slice(-4);   // a PIN typed as a number lost its leading zeros
+      return { id: String(r[0]).trim(), name: String(r[1]).trim(), pin: pin,
+               active: r[3] === true, manager: r[4] === true };
+    });
+}
+
+function readLog_() {
+  var sh = sheet_(T.log);
+  var n = sh.getLastRow() - 1;
+  if (n < 1) return [];
+  return sh.getRange(2, 1, n, LOG_HEAD.length).getValues().map(function (r, i) {
+    return { row: i + 2, event_id: String(r[0]), emp_id: String(r[1]).trim(), action: String(r[3]).trim(),
+             time: r[4] instanceof Date ? r[4] : null, received: r[5] instanceof Date ? r[5] : null,
+             edited: !!r[7], editedAt: r[8] instanceof Date ? r[8] : null,
+             original: r[9] === '' ? undefined : r[9], note: String(r[10] || '') };
+  });
+}
+
+function sha256Bytes_(s) { return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s, Utilities.Charset.UTF_8); }
+
+// ====================================================================== web app
+function doGet(e) {
+  var p = (e && e.parameter) || {};
+  if (!keyOk_(p.key)) return json_({ ok: false, error: 'bad key' });
+  configure_();
+  var key = PropertiesService.getScriptProperties().getProperty('PAIRING_KEY');
+  if (p.op === 'bootstrap') {
+    var today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
+    var todays = readLog_().filter(function (ev) { return ev.time && Utilities.formatDate(ev.time, TZ, 'yyyy-MM-dd') === today; })
+      .map(function (ev) { return { event_id: ev.event_id, emp_id: ev.emp_id, action: ev.action, time: ev.time.toISOString() }; });
+    return json_({
+      ok: true, serverTime: new Date().toISOString(), shopName: settings_().shopName,
+      employees: employees_().filter(function (x) { return x.active && /^\d{4}$/.test(x.pin); }).map(function (x) {
+        return { id: x.id, name: x.name, manager: x.manager, pinHash: SM.pinHash(sha256Bytes_, key, x.id, x.pin) };
+      }),
+      today: todays,
+    });
+  }
+  return json_({ ok: true, serverTime: new Date().toISOString() });
+}
+
+function doPost(e) {
+  var body;
+  try { body = JSON.parse(e.postData.contents); } catch (err) { return json_({ ok: false, error: 'bad json' }); }
+  if (!keyOk_(body.key)) return json_({ ok: false, error: 'bad key' });
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var sh = sheet_(T.log);
+    var n = sh.getLastRow() - 1;
+    var have = {};
+    if (n > 0) sh.getRange(2, 1, n, 1).getValues().forEach(function (r) { have[String(r[0])] = true; });
+    var names = {};
+    employees_().forEach(function (x) { names[x.id] = x.name; });
+    var now = new Date();
+    var rows = [], accepted = [];
+    (body.events || []).slice().sort(function (a, b) { return String(a.tablet_time) < String(b.tablet_time) ? -1 : 1; })
+      .forEach(function (ev) {
+        if (!ev || !ev.event_id) return;
+        accepted.push(ev.event_id);                    // already stored also counts as accepted
+        if (have[ev.event_id] || SM.ACTIONS.indexOf(ev.action) < 0) return;
+        have[ev.event_id] = true;
+        rows.push([ev.event_id, ev.emp_id, names[ev.emp_id] || '', ev.action, new Date(ev.tablet_time), now,
+                   String(body.device || ''), '', '', '', '']);
+      });
+    if (rows.length) sh.getRange(sh.getLastRow() + 1, 1, rows.length, LOG_HEAD.length).setValues(rows);
+    heartbeat_(String(body.device || 'tablet'), body.status || {}, now);
+    return json_({ ok: true, accepted: accepted, inserted: rows.length });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function heartbeat_(device, st, now) {
+  var sh = sheet_(T.tab);
+  var vals = sh.getDataRange().getValues();
+  var row = [device, now, Number(st.pending) || 0, st.oldest ? new Date(st.oldest) : '', st.persisted ? 'Yes' : 'No',
+             String(st.version || ''), ''];
+  for (var i = 1; i < vals.length; i++) {
+    if (vals[i][0] === device) { row[6] = vals[i][6]; sh.getRange(i + 1, 1, 1, row.length).setValues([row]); return; }
+  }
+  sh.appendRow(row);
+}
+
+// ====================================================================== manager edits
+function onEditInstalled(e) {
+  var r = e && e.range;
+  if (!r || r.getSheet().getName() !== T.log || r.getRow() < 2) return;
+  var c1 = r.getColumn(), c2 = c1 + r.getNumColumns() - 1;
+  var touches = [COL.emp, COL.action, COL.time].some(function (c) { return c >= c1 && c <= c2; });
+  if (!touches) return;
+  var sh = r.getSheet();
+  var who = (e.user && e.user.getEmail && e.user.getEmail()) || 'Manager';
+  var now = new Date();
+  var single = r.getNumRows() === 1 && r.getNumColumns() === 1;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    for (var row = r.getRow(); row < r.getRow() + r.getNumRows(); row++) {
+      var vals = sh.getRange(row, 1, 1, LOG_HEAD.length).getValues()[0];
+      if (!String(vals[COL.emp - 1]).trim() && !String(vals[COL.action - 1]).trim() && !vals[COL.time - 1]) continue;
+      var id = String(vals[0]);
+      var added = false;
+      if (!id) {                                         // a row the manager added by hand
+        added = true;
+        id = 'manual-' + Utilities.getUuid();
+        sh.getRange(row, COL.id).setValue(id);
+        sh.getRange(row, COL.received, 1, 2).setValues([[now, 'Manual entry']]);
+      }
+      var empName = '';
+      var emps = employees_();
+      for (var k = 0; k < emps.length; k++) if (emps[k].id === String(vals[COL.emp - 1]).trim()) empName = emps[k].name;
+      if (empName) sh.getRange(row, COL.name).setValue(empName);
+      var oldV = added ? '(added by manager)' : single ? describeOld_(e.oldValue, c1 === COL.time) : '(several cells changed)';
+      if (vals[COL.orig - 1] === '') sh.getRange(row, COL.orig).setValue(oldV === '' ? '(empty)' : oldV);
+      sh.getRange(row, COL.by, 1, 2).setValues([[who, now]]);
+      var action = String(vals[COL.action - 1]).trim();
+      var field = c1 !== c2 ? 'Several fields'
+        : c1 === COL.time ? (SM.FIELD[action] || action || 'Time') + ' time'
+        : c1 === COL.action ? 'Action' : 'Employee ID';
+      sheet_(T.aud).appendRow([now, id, String(vals[COL.emp - 1]), field, oldV, single ? e.value : '', who]);
+    }
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** e.oldValue for a date cell is a serial number: show it as a readable time instead. */
+function describeOld_(v, isTime) {
+  if (v === undefined || v === null) return '';
+  if (isTime && /^\d+(\.\d+)?$/.test(String(v))) {
+    var d = new Date(Math.round((Number(v) - 25569) * 864e5));     // serial -> parts (read as UTC)
+    return Utilities.formatDate(d, 'UTC', 'EEE d MMM h:mm a');
+  }
+  return String(v);
+}
+
+// ====================================================================== timer
+function tick() {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) return;
+  try {
+    configure_();
+    var now = new Date();
+    weeklyReports_(now);
+    updatedReports_(now);
+    tabletCheck_(now);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function ledger_() {
+  return sheet_(T.rep).getDataRange().getValues().slice(1).map(function (r) {
+    return { week: r[0] instanceof Date ? Utilities.formatDate(r[0], TZ, 'yyyy-MM-dd') : String(r[0]),
+             version: Number(r[1]), status: String(r[2]), at: r[3] instanceof Date ? r[3] : null };
+  });
+}
+
+function weeklyReports_(now) {
+  var sent = ledger_().filter(function (l) { return l.status === 'SENT'; }).map(function (l) { return l.week; });
+  var firstWeek = PropertiesService.getScriptProperties().getProperty('FIRST_WEEK') || SM.weekKeyOf(now);
+  SM.weeksDue(now, sent, SEND_HOUR).filter(function (w) { return w >= firstWeek; }).forEach(function (week) {
+    try {
+      sendReport_(week, 1, false);
+    } catch (err) {
+      sheet_(T.rep).appendRow([week, 1, 'FAILED', now, '', '', String(err && err.message || err)]);
+      failureAlert_(week, err, now);
+    }
+  });
+}
+
+function updatedReports_(now) {
+  var led = ledger_().filter(function (l) { return l.status === 'SENT'; });
+  var weeks = {};
+  led.forEach(function (l) {
+    var w = weeks[l.week] = weeks[l.week] || { maxV: 0, lastAt: null };
+    if (l.version > w.maxV) w.maxV = l.version;
+    if (!w.lastAt || l.at > w.lastAt) w.lastAt = l.at;
+  });
+  var recent = [SM.weekKeyOf(now), SM.addDays(SM.weekKeyOf(now), -7), SM.addDays(SM.weekKeyOf(now), -14)];
+  var log = null;
+  Object.keys(weeks).forEach(function (week) {
+    if (recent.indexOf(week) < 0) return;
+    log = log || readLog_();
+    var days = SM.weekDays(week);
+    var lastChange = null;
+    log.forEach(function (ev) {
+      if (!ev.time || days.indexOf(Utilities.formatDate(ev.time, TZ, 'yyyy-MM-dd')) < 0) return;
+      [ev.received, ev.editedAt].forEach(function (t) { if (t && (!lastChange || t > lastChange)) lastChange = t; });
+    });
+    if (SM.updateDue(now, weeks[week].lastAt, lastChange, UPDATE_HOUR)) {
+      try { sendReport_(week, weeks[week].maxV + 1, false); }
+      catch (err) { sheet_(T.rep).appendRow([week, weeks[week].maxV + 1, 'FAILED', now, '', '', String(err && err.message || err)]); }
+    }
+  });
+}
+
+function failureAlert_(week, err, now) {
+  var led = ledger_();
+  if (led.some(function (l) { return l.week === week && l.status === 'ALERTED'; })) return;
+  var fails = led.filter(function (l) { return l.week === week && l.status === 'FAILED'; }).length;
+  if (fails < 4) return;                                    // about an hour of retries first
+  var s = settings_();
+  if (!s.emails.length) return;
+  MailApp.sendEmail(s.emails.join(','), s.shopName + ' — ShiftMate weekly report could not be sent',
+    'The weekly report for the week starting ' + week + ' has not been sent yet.\n\nLast error: ' +
+    (err && err.message || err) + '\n\nShiftMate keeps retrying every 15 minutes. Check the Reports tab in the ShiftMate sheet.');
+  sheet_(T.rep).appendRow([week, '', 'ALERTED', now, s.emails.join(', '), '', 'Failure alert sent']);
+}
+
+function tabletCheck_(now) {
+  var hh = Number(Utilities.formatDate(now, TZ, 'H'));
+  if (hh < ALERT_HOURS[0] || hh >= ALERT_HOURS[1]) return;
+  var s = settings_();
+  var sh = sheet_(T.tab);
+  var vals = sh.getDataRange().getValues();
+  for (var i = 1; i < vals.length; i++) {
+    var last = vals[i][1];
+    if (!(last instanceof Date)) continue;
+    var stamp = last.toISOString();
+    if ((now - last) / 36e5 < s.offlineHours || vals[i][6] === stamp || !s.emails.length) continue;
+    MailApp.sendEmail(s.emails.join(','), s.shopName + ' — ShiftMate tablet is offline',
+      'The ShiftMate tablet "' + vals[i][0] + '" has not been in touch since ' +
+      Utilities.formatDate(last, TZ, 'EEE d MMM h:mm a') + '.\n\nStaff can keep using it — taps are saved on the tablet ' +
+      'and sent when it reconnects. Please check the shop Wi-Fi and that the tablet is on and charging.');
+    sh.getRange(i + 1, 7).setValue(stamp);
+  }
+}
+
+// ====================================================================== reports
+function sendTestReport() {
+  configure_();
+  var url = sendReport_(SM.weekKeyOf(new Date()), 1, true);
+  SpreadsheetApp.getUi().alert('Test report sent to ' + settings_().emails.join(', ') + '\n\nDrive copy: ' + url);
+}
+
+function resendLastWeek() {
+  configure_();
+  var week = SM.addDays(SM.weekKeyOf(new Date()), -7);
+  var maxV = 0;
+  ledger_().forEach(function (l) { if (l.week === week && l.status === 'SENT' && l.version > maxV) maxV = l.version; });
+  var url = sendReport_(week, maxV + 1, false);
+  SpreadsheetApp.getUi().alert('Report for week starting ' + week + ' sent (v' + (maxV + 1) + ').\n\nDrive copy: ' + url);
+}
+
+function weekLabel_(week) {
+  var mon = Utilities.parseDate(week, TZ, 'yyyy-MM-dd');
+  var sun = Utilities.parseDate(SM.addDays(week, 6), TZ, 'yyyy-MM-dd');
+  return Utilities.formatDate(mon, TZ, 'EEE d MMM') + ' – ' + Utilities.formatDate(sun, TZ, 'EEE d MMM yyyy');
+}
+
+/** Build, export, upload and email one week's report. Returns the Drive file URL. */
+function sendReport_(week, version, isTest) {
+  var s = settings_();
+  if (!s.emails.length) throw new Error('No report email set on the Settings tab.');
+  var days = SM.weekDays(week);
+  var emps = employees_();
+  var log = readLog_().filter(function (ev) { return ev.time && days.indexOf(Utilities.formatDate(ev.time, TZ, 'yyyy-MM-dd')) >= 0; });
+  var shifts = SM.buildShifts(log);
+  var ids = {};
+  log.forEach(function (ev) { ids[ev.event_id] = ev; });
+  var audit = sheet_(T.aud).getDataRange().getValues().slice(1)
+    .filter(function (r) { return ids[String(r[1])]; })
+    .map(function (r) {
+      return { changedAt: r[0], emp_id: String(r[2]), field: r[3], oldValue: r[4], newValue: r[5], by: r[6],
+               reason: ids[String(r[1])].note };
+    });
+  var meta = { shopName: s.shopName, weekLabel: weekLabel_(week), version: version,
+               generatedLabel: Utilities.formatDate(new Date(), TZ, 'EEE d MMM yyyy, h:mm a') };
+  var model = SMReport.buildReportModel({ SM: SM, meta: meta, employees: emps, shifts: shifts, audit: audit });
+
+  var base = (isTest ? 'TEST_' : '') + 'ShiftMate_Weekly_Report_' + week + '_to_' + days[6] + (version > 1 ? '_v' + version : '');
+  var blob = renderXlsx_(model, base);
+
+  // Drive first (replacing a same-named copy, so a retry never makes duplicates), then email.
+  var folders = DriveApp.getFoldersByName(s.folder);
+  var folder = folders.hasNext() ? folders.next() : DriveApp.createFolder(s.folder);
+  var same = folder.getFilesByName(blob.getName());
+  while (same.hasNext()) same.next().setTrashed(true);
+  var file = folder.createFile(blob);
+
+  var incomplete = shifts.filter(function (x) { return SM.shiftStatus(x).indexOf('Incomplete') === 0; }).length;
+  var subject = (isTest ? '[TEST] ' : '') + s.shopName + ' — weekly hours report, ' + meta.weekLabel + (version > 1 ? ' (updated v' + version + ')' : '');
+  var body = 'Hi,\n\nAttached is the ShiftMate hours report for ' + meta.weekLabel + '.\n\n' +
+    '• Shifts recorded: ' + shifts.length + '\n' +
+    '• Need checking (No entry): ' + incomplete + '\n' +
+    (version > 1 ? '• This is an updated report: times were added or corrected after the earlier version.\n' : '') +
+    '\nA copy is saved in Google Drive: ' + file.getUrl() + '\n\n— ShiftMate';
+  MailApp.sendEmail({ to: s.emails.join(','), subject: subject, body: body, attachments: [blob] });
+
+  sheet_(T.rep).appendRow([week, version, isTest ? 'TEST' : 'SENT', new Date(), s.emails.join(', '), file.getUrl(), '']);
+  return file.getUrl();
+}
+
+/** Write the report model into a temporary Google Sheet, export it as .xlsx, then delete it. */
+function renderXlsx_(model, baseName) {
+  var ss = SpreadsheetApp.create(baseName);
+  ss.setSpreadsheetTimeZone(TZ);
+  try {
+    var first = ss.getSheets()[0];
+    model.sheets.forEach(function (m, idx) {
+      var sh = idx === 0 ? first.setName(m.name) : ss.insertSheet(m.name);
+      var width = Math.max.apply(null, m.rows.map(function (r) { return r.length; }).concat([m.widths.length]));
+      var H = m.rows.length;
+      var V = [], BG = [], FC = [], FW = [], FS = [], NT = [], AL = [], WR = [], SZ = [];
+      m.rows.forEach(function (row) {
+        var v = [], bg = [], fc = [], fw = [], fs = [], nt = [], al = [], wr = [], sz = [];
+        for (var c = 0; c < width; c++) {
+          var x = row[c];
+          if (typeof x === 'string') x = { v: x };
+          x = x || { v: '' };
+          var val = x.v;
+          if (val && val.$day) val = Utilities.parseDate(val.$day, TZ, 'yyyy-MM-dd');
+          v.push(val === undefined || val === null ? '' : val);
+          bg.push(x.bg || '#FFFFFF'); fc.push(x.fc || '#000000'); fw.push(x.bold ? 'bold' : 'normal');
+          fs.push(x.italic ? 'italic' : 'normal'); nt.push(x.note || ''); al.push(x.align || 'left');
+          wr.push(!!x.wrap); sz.push(x.size || 10);
+        }
+        V.push(v); BG.push(bg); FC.push(fc); FW.push(fw); FS.push(fs); NT.push(nt); AL.push(al); WR.push(wr); SZ.push(sz);
+      });
+      var rg = sh.getRange(1, 1, H, width);
+      rg.setValues(V).setBackgrounds(BG).setFontColors(FC).setFontWeights(FW).setFontStyles(FS)
+        .setNotes(NT).setHorizontalAlignments(AL).setWraps(WR).setFontSizes(SZ).setFontFamily('Arial')
+        .setVerticalAlignment('middle');
+      m.rows.forEach(function (row, r) {
+        row.forEach(function (x, c) { if (x && x.fmt) sh.getRange(r + 1, c + 1).setNumberFormat(x.fmt); });
+      });
+      (m.merges || []).forEach(function (g) { sh.getRange(g[0], g[1], g[2], g[3]).merge(); });
+      m.widths.forEach(function (w, i) { sh.setColumnWidth(i + 1, Math.round(w * 7 + 10)); });
+      if (m.freeze) { sh.setFrozenRows(m.freeze.rows || 0); sh.setFrozenColumns(m.freeze.cols || 0); }
+      if (m.headerHeight) sh.setRowHeight(m.headerHeight.row, m.headerHeight.px);
+      sh.setHiddenGridlines(true);
+    });
+    SpreadsheetApp.flush();
+    var res = UrlFetchApp.fetch('https://docs.google.com/spreadsheets/d/' + ss.getId() + '/export?format=xlsx',
+      { headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, muteHttpExceptions: true });
+    if (res.getResponseCode() !== 200) throw new Error('xlsx export failed: HTTP ' + res.getResponseCode());
+    return res.getBlob().setName(baseName + '.xlsx');
+  } finally {
+    DriveApp.getFileById(ss.getId()).setTrashed(true);
+  }
+}

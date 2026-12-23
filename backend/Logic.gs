@@ -1,0 +1,161 @@
+/**
+ * ShiftMate — pure logic (no Apps Script services).
+ *
+ * Everything here works on plain values, so the same file runs in Apps Script and in
+ * Node for the automated tests. Time-zone work is injected: call SM.setLocalParts(fn),
+ * where fn(date) returns { date: 'YYYY-MM-DD', dow: 1..7 (Mon=1), hh: 0..23, mm: 0..59 }
+ * in shop-local time (Pacific/Auckland).
+ */
+var SM = (function () {
+  var NE = 'No entry';
+  var NB = 'No break';
+  var ACTIONS = ['in', 'break_start', 'break_end', 'no_break', 'out'];
+  var FIELD = { in: 'In', break_start: 'Break start', break_end: 'Break end', out: 'Out' };
+  var DUP_MS = 2 * 60 * 1000;
+
+  function isDate(x) { return Object.prototype.toString.call(x) === '[object Date]' && !isNaN(x); }
+
+  var localParts = null;
+  function setLocalParts(fn) { localParts = fn; }
+  function day(date) { return localParts(date).date; }
+
+  // ------------------------------------------------------------------ dates & weeks
+  function addDays(isoDate, n) {
+    var d = new Date(isoDate + 'T00:00:00Z');
+    d.setUTCDate(d.getUTCDate() + n);
+    return d.toISOString().slice(0, 10);
+  }
+
+  /** Monday (YYYY-MM-DD) of the shop-local week that contains `date`. */
+  function weekKeyOf(date) {
+    var p = localParts(date);
+    return addDays(p.date, -(p.dow - 1));
+  }
+
+  function weekDays(weekKey) {
+    var out = [];
+    for (var i = 0; i < 7; i++) out.push(addDays(weekKey, i));
+    return out;
+  }
+
+  /** True once it is Sunday `sendHour`:00 (shop time) or later for that week. */
+  function cutoffPassed(now, weekKey, sendHour) {
+    var sunday = addDays(weekKey, 6);
+    var p = localParts(now);
+    if (p.date > sunday) return true;
+    return p.date === sunday && p.hh >= sendHour;
+  }
+
+  // ------------------------------------------------------------------ shifts
+  /**
+   * Turn time-log events into shifts (one row per In ... Out).
+   * events: [{ event_id, emp_id, action, time: Date, edited: bool, original: any, note: string }]
+   * A shift never crosses midnight (the shop closes before 7 pm), so a new day closes an open shift.
+   */
+  function buildShifts(events) {
+    var byEmp = {};
+    events.forEach(function (ev) {
+      if (ACTIONS.indexOf(ev.action) < 0 || !(isDate(ev.time)) || isNaN(ev.time)) return;
+      (byEmp[ev.emp_id] = byEmp[ev.emp_id] || []).push(ev);
+    });
+    var shifts = [];
+    Object.keys(byEmp).forEach(function (emp) {
+      var evs = byEmp[emp].sort(function (a, b) { return a.time - b.time; });
+      var cur = null, last = null;
+      var close = function () { if (cur) { shifts.push(cur); last = cur; } cur = null; };
+      // the same action again within 2 minutes is a double tap / duplicate entry: note it, don't split the shift
+      var isRepeat = function (s, ev) { return s && s[ev.action] && Math.abs(ev.time - s[ev.action].time) < DUP_MS; };
+      var open = function (ev) {
+        cur = { date: day(ev.time), emp_id: emp, in: null, break_start: null, break_end: null,
+                out: null, noBreak: false, edited: {}, notes: [], extra: [] };
+      };
+      evs.forEach(function (ev) {
+        if (cur && day(ev.time) !== cur.date) close();
+        if (isRepeat(cur, ev)) { cur.extra.push(ev); return; }
+        if (!cur && isRepeat(last, ev) && day(ev.time) === last.date) { last.extra.push(ev); return; }
+        if (ev.action === 'no_break' && cur && cur.noBreak) return;
+        // "no break" that lands just after the shift's Out (same moment, or a late sync) belongs to that shift
+        if (ev.action === 'no_break' && !cur && last && day(ev.time) === last.date && last.out &&
+            Math.abs(ev.time - last.out.time) < DUP_MS) { last.noBreak = true; return; }
+        if (ev.action === 'in') { close(); open(ev); }
+        if (!cur) open(ev);
+        if (ev.action === 'no_break') { cur.noBreak = true; }
+        else if (cur[ev.action]) { cur.extra.push(ev); }          // e.g. a second break: kept, noted
+        else { cur[ev.action] = ev; }
+        if (ev.edited && FIELD[ev.action]) cur.edited[ev.action] = { original: ev.original };
+        if (ev.note) cur.notes.push(ev.note);
+        if (ev.action === 'out') close();
+      });
+      close();
+    });
+    shifts.sort(function (a, b) {
+      return a.date < b.date ? -1 : a.date > b.date ? 1 : (a.emp_id < b.emp_id ? -1 : a.emp_id > b.emp_id ? 1 : 0);
+    });
+    return shifts;
+  }
+
+  /** The four time cells of a shift: a Date, or 'No entry' / 'No break'. */
+  function shiftCells(s) {
+    var t = function (k) { return s[k] ? s[k].time : NE; };
+    var noBreak = s.noBreak && !s.break_start && !s.break_end;
+    return {
+      in: t('in'),
+      break_start: noBreak ? NB : t('break_start'),
+      break_end: noBreak ? NB : t('break_end'),
+      out: t('out'),
+    };
+  }
+
+  function shiftStatus(s) {
+    var c = shiftCells(s);
+    if ([c.in, c.break_start, c.break_end, c.out].indexOf(NE) >= 0) return 'Incomplete – No entry';
+    if (Object.keys(s.edited).length) return 'Edited by manager';
+    if (c.break_start === NB) return 'No break';
+    return 'Complete';
+  }
+
+  /** Same rule as the spreadsheet formula, for tests and checks. */
+  function paidHours(s) {
+    var c = shiftCells(s);
+    if (!(isDate(c.in)) || !(isDate(c.out))) return null;
+    var brk = 0;
+    if (isDate(c.break_start) && isDate(c.break_end)) brk = c.break_end - c.break_start;
+    else if (c.break_start !== NB) return null;
+    return Math.round(((c.out - c.in) - brk) / 36e5 * 100) / 100;
+  }
+
+  // ------------------------------------------------------------------ PIN hash
+  /** Hex SHA-256 of `${pairingKey}:${empId}:${pin}`; `sha256Bytes` is injected (Apps Script or Node). */
+  function pinHash(sha256Bytes, pairingKey, empId, pin) {
+    var bytes = sha256Bytes(pairingKey + ':' + empId + ':' + String(pin).trim());
+    return bytes.map(function (b) { var v = (b + 256) % 256; return (v < 16 ? '0' : '') + v.toString(16); }).join('');
+  }
+
+  // ------------------------------------------------------------------ report decisions
+  /** Weeks whose report is due and not yet sent (checks this week and last week). */
+  function weeksDue(now, sentWeeks, sendHour) {
+    var thisWeek = weekKeyOf(now);
+    var lastWeek = addDays(thisWeek, -7);
+    return [lastWeek, thisWeek].filter(function (w) {
+      return cutoffPassed(now, w, sendHour) && sentWeeks.indexOf(w) < 0;
+    });
+  }
+
+  /** An updated version is due when data for an already-sent week changed after it was sent. */
+  function updateDue(now, lastSentAt, lastChangeAt, updateHour) {
+    if (!lastSentAt || !lastChangeAt || lastChangeAt <= lastSentAt) return false;
+    var p = localParts(now);
+    var sentDay = localParts(lastSentAt).date;
+    return p.date > sentDay && p.hh >= updateHour;   // the next morning or later
+  }
+
+  return {
+    isDate: isDate, NE: NE, NB: NB, ACTIONS: ACTIONS, FIELD: FIELD,
+    setLocalParts: setLocalParts, addDays: addDays, weekKeyOf: weekKeyOf, weekDays: weekDays,
+    cutoffPassed: cutoffPassed, buildShifts: buildShifts, shiftCells: shiftCells,
+    shiftStatus: shiftStatus, paidHours: paidHours, pinHash: pinHash,
+    weeksDue: weeksDue, updateDue: updateDue,
+  };
+})();
+
+if (typeof module !== 'undefined') module.exports = SM;

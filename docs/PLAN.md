@@ -1,0 +1,37 @@
+# Build plan — Stage 1 tablet app
+
+Work one milestone at a time. At the end of each: run the tests, summarise what changed, and wait for Isanka's OK.
+
+## M1 — Data layer (no UI polish yet)
+- `app/js/db.js`: IndexedDB stores `outbox` (keyPath `event_id`), `cache` (bootstrap: employees, today, shopName),
+  `settings` (url, key, device). Request `navigator.storage.persist()` at start.
+- `app/js/sync.js`: POST outbox (sorted by `tablet_time`), delete only `accepted`, follow-up sync if not empty,
+  triggers (tap, online, 30 s), heartbeat every 5 min, bootstrap every 10 min + on online.
+- `app/js/state.js`: pure functions — status of each employee today, next action (table in `docs/API.md`),
+  hours so far, `no_break` timestamp = `out` − 1 ms. Unit-test these with `node --test tests/`.
+- `app/js/pin.js`: WebCrypto SHA-256 hash, compare with `pinHash`, 3-strikes 1-minute lockout per employee.
+- **Done when:** unit tests pass for state.js and pin.js (incl. a hash that matches `backend/test` vectors).
+
+## M2 — Screens
+- Home, PIN, My day, No-break confirm, per `docs/UI-SPEC.md` and `docs/design/`. Offline banner, idle timeouts.
+- **Done when:** a Playwright test walks a full shift (In → Break start → Break end → Out) and a no-break shift.
+
+## M3 — Manager & setup
+- First-time setup screen, manager PIN, status panel, Sync now / Refresh / Change connection.
+- **Done when:** a Playwright test does first setup against the fake Apps Script and shows ✅.
+
+## M4 — Offline + PWA
+- `sw.js` app-shell cache with `CACHE_VERSION`, `manifest.json` (landscape, standalone, icons).
+- **Done when:** Playwright: go offline → reload → app opens → taps queue → back online → synced, no duplicates;
+  lost reply → re-send → still no duplicates (reuse `poc/test/test_offline_poc.py` ideas, fake server returns
+  `bootstrap` too).
+
+## M5 — Real backend + emulator
+- Deploy to Netlify, connect to Isanka's test Sheet "ShiftMate", run on the Android emulator (Pixel Tablet, API 36):
+  install, first setup, shifts for 2 test employees, airplane-mode test, check Time log + a TEST report.
+- Turn off the Netlify site toolbar.
+
+## M6 — Hand-over prep
+- Real Galaxy Tab A11+: battery protection Maximum, app pinning, screen timeout, landscape lock.
+- Remove test data (`removeTestData`, delete `TestData.gs`), set Settings (shop name, owner email), real staff.
+- One-page guide for the owner: adding staff, fixing a forgotten time, where reports go.

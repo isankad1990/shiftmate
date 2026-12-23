@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Stage 1 — PIN sign-in</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+a{color:inherit;text-decoration:none}a:hover{color:inherit}
+</style>
+</helmet>
+<div style="width:1280px;height:800px;box-sizing:border-box;background:#F5F4EF;font-family:Inter,system-ui,sans-serif;color:#16181D;display:flex">
+  <section style="width:520px;background:#16181D;color:#FFFFFF;padding:40px 48px;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between">
+    <a href="S1Home.dc.html" style="align-self:flex-start;height:52px;padding:0 20px;border-radius:14px;border:1px solid #4A4F5A;display:flex;align-items:center;gap:10px;font-size:16px;color:#E6E8EC">
+      <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"></path></svg>
+      Not you? Go back
+    </a>
+    <div style="display:flex;flex-direction:column;gap:18px">
+      <div style="width:120px;height:120px;border-radius:50%;background:#0F766E;font-family:'Space Grotesk',sans-serif;font-size:44px;font-weight:700;display:flex;align-items:center;justify-content:center">SW</div>
+      <h1 style="margin:0;font-family:'Space Grotesk',sans-serif;font-size:44px;font-weight:700;line-height:1.1">Kia ora, Sam</h1>
+      <p style="margin:0;font-size:20px;color:#C9CCD3;line-height:1.45">Enter your 4-digit PIN to record your time.</p>
+      <div style="display:flex;gap:16px;margin-top:8px" aria-label="2 of 4 digits entered">
+        <span style="width:26px;height:26px;border-radius:50%;background:#FFFFFF"></span>
+        <span style="width:26px;height:26px;border-radius:50%;background:#FFFFFF"></span>
+        <span style="width:26px;height:26px;border-radius:50%;border:2px solid #8B909C;box-sizing:border-box"></span>
+        <span style="width:26px;height:26px;border-radius:50%;border:2px solid #8B909C;box-sizing:border-box"></span>
+      </div>
+    </div>
+    <div style="font-size:15px;color:#A9AEB8;line-height:1.5">Forgot your PIN? Ask your manager to reset it.<br>3 wrong tries locks sign-in for 1 minute.</div>
+  </section>
+
+  <section style="flex:1;padding:48px 72px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px">
+    <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;width:540px">
+      <sc-for list="{{keys}}" as="k" hint-placeholder-count="12">
+        <button type="button" aria-label="{{k.label}}" style="height:104px;border-radius:22px;border:none;background:{{k.bg}};color:{{k.fg}};font-family:'Space Grotesk',sans-serif;font-size:{{k.size}};font-weight:600;cursor:pointer">{{k.text}}</button>
+      </sc-for>
+    </div>
+    <a href="S1MyDay.dc.html" style="width:540px;height:80px;border-radius:22px;background:#0F766E;color:#FFFFFF;font-size:24px;font-weight:700;display:flex;align-items:center;justify-content:center;gap:12px">
+      Sign in
+      <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"></path><path d="M13 6l6 6-6 6"></path></svg>
+    </a>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const d = (n) => ({ text: String(n), label: 'Digit ' + n, bg: '#FFFFFF', fg: '#16181D', size: '38px' });
+    return {
+      keys: [d(1), d(2), d(3), d(4), d(5), d(6), d(7), d(8), d(9),
+        { text: 'Clear', label: 'Clear PIN', bg: '#E9E7E0', fg: '#3D414B', size: '22px' },
+        d(0),
+        { text: '⌫', label: 'Delete last digit', bg: '#E9E7E0', fg: '#3D414B', size: '30px' }]
+    };
+  }
+}
+</script>
+</body>
+</html>

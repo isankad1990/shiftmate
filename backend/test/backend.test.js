@@ -1,0 +1,221 @@
+// Node tests for Logic.gs and Report.gs (run: node --test backend/test/)
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const crypto = require('crypto');
+
+function load(file) {
+  const ctx = { module: { exports: {} } };
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), ctx);
+  return ctx.module.exports;
+}
+const SM = load('Logic.gs');
+const R = load('Report.gs');
+
+// Shop-local time, the way Apps Script's Utilities.formatDate does it
+const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'Pacific/Auckland', year: 'numeric', month: '2-digit',
+  day: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'short', hourCycle: 'h23' });
+const DOW = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 };
+SM.setLocalParts((d) => {
+  const p = Object.fromEntries(fmt.formatToParts(d).map((x) => [x.type, x.value]));
+  return { date: `${p.year}-${p.month}-${p.day}`, dow: DOW[p.weekday], hh: +p.hour, mm: +p.minute };
+});
+// December is NZ daylight time (+13:00)
+const nz = (d, hm, off = '+13:00') => new Date(`2026-12-${String(d).padStart(2, '0')}T${hm}:00${off}`);
+
+// ------------------------------------------------------------------ weeks & cutoff
+test('week key is the shop-local Monday', () => {
+  assert.strictEqual(SM.weekKeyOf(nz(7, '00:30')), '2026-12-07');
+  assert.strictEqual(SM.weekKeyOf(nz(13, '23:59')), '2026-12-07');   // Sunday night still same week
+  assert.strictEqual(SM.weekKeyOf(nz(14, '00:00')), '2026-12-14');
+  // 13 Dec 22:00 NZ is 13 Dec 09:00 UTC — must not be confused by UTC
+  assert.strictEqual(SM.weekKeyOf(new Date('2026-12-13T09:00:00Z')), '2026-12-07');
+});
+
+test('week key across the April daylight-saving change', () => {
+  // NZ DST ends Sun 5 Apr 2026 3am (+13 -> +12)
+  assert.strictEqual(SM.weekKeyOf(new Date('2026-04-05T21:00:00+12:00')), '2026-03-30');
+  assert.strictEqual(SM.weekKeyOf(new Date('2026-04-06T00:10:00+12:00')), '2026-04-06');
+});
+
+test('report cutoff is Sunday 10 pm shop time', () => {
+  assert.strictEqual(SM.cutoffPassed(nz(13, '21:59'), '2026-12-07', 22), false);
+  assert.strictEqual(SM.cutoffPassed(nz(13, '22:00'), '2026-12-07', 22), true);
+  assert.strictEqual(SM.cutoffPassed(nz(14, '08:00'), '2026-12-07', 22), true);
+  assert.strictEqual(SM.cutoffPassed(nz(10, '23:00'), '2026-12-07', 22), false);
+});
+
+test('weeksDue: sends this week after 10 pm, catches up last week, never twice', () => {
+  assert.deepStrictEqual([...SM.weeksDue(nz(13, '21:45'), ['2026-11-30'], 22)], []);
+  assert.deepStrictEqual([...SM.weeksDue(nz(13, '22:05'), ['2026-11-30'], 22)], ['2026-12-07']);
+  assert.deepStrictEqual([...SM.weeksDue(nz(13, '22:20'), ['2026-11-30', '2026-12-07'], 22)], []);
+  // the Sunday run failed until Monday: last week is still due
+  assert.deepStrictEqual([...SM.weeksDue(nz(14, '06:00'), ['2026-11-30'], 22)], ['2026-12-07']);
+});
+
+test('updated report is due the next morning only if data changed after sending', () => {
+  const sent = nz(13, '22:05');
+  assert.strictEqual(SM.updateDue(nz(14, '06:59'), sent, nz(14, '01:00'), 7), false);
+  assert.strictEqual(SM.updateDue(nz(14, '07:00'), sent, nz(14, '01:00'), 7), true);
+  assert.strictEqual(SM.updateDue(nz(14, '09:00'), sent, nz(13, '18:00'), 7), false);   // change before send
+  assert.strictEqual(SM.updateDue(nz(14, '09:00'), sent, null, 7), false);
+});
+
+// ------------------------------------------------------------------ shifts
+let n = 0;
+const ev = (emp, action, d, hm, extra = {}) => ({ event_id: `e${++n}`, emp_id: emp, action, time: nz(d, hm), ...extra });
+
+test('a normal shift', () => {
+  const s = SM.buildShifts([ev('E1', 'in', 7, '08:00'), ev('E1', 'break_start', 7, '12:00'),
+                            ev('E1', 'break_end', 7, '12:30'), ev('E1', 'out', 7, '16:30')]);
+  assert.strictEqual(s.length, 1);
+  assert.strictEqual(SM.shiftStatus(s[0]), 'Complete');
+  assert.strictEqual(SM.paidHours(s[0]), 8.0);
+});
+
+test('events arrive out of order (offline sync) but are sorted by time', () => {
+  const s = SM.buildShifts([ev('E1', 'out', 7, '16:30'), ev('E1', 'break_end', 7, '12:30'),
+                            ev('E1', 'in', 7, '08:00'), ev('E1', 'break_start', 7, '12:00')]);
+  assert.strictEqual(s.length, 1);
+  assert.strictEqual(SM.paidHours(s[0]), 8.0);
+});
+
+test('short shift with confirmed no break', () => {
+  const s = SM.buildShifts([ev('E2', 'in', 7, '11:00'), ev('E2', 'no_break', 7, '14:30'), ev('E2', 'out', 7, '14:30')]);
+  const c = SM.shiftCells(s[0]);
+  assert.strictEqual(c.break_start, 'No break');
+  assert.strictEqual(SM.shiftStatus(s[0]), 'No break');
+  assert.strictEqual(SM.paidHours(s[0]), 3.5);
+});
+
+test('forgot to clock out -> No entry, hours not calculated', () => {
+  const s = SM.buildShifts([ev('E3', 'in', 8, '08:00'), ev('E3', 'break_start', 8, '12:00'), ev('E3', 'break_end', 8, '12:30')]);
+  assert.strictEqual(SM.shiftCells(s[0]).out, 'No entry');
+  assert.strictEqual(SM.shiftStatus(s[0]), 'Incomplete – No entry');
+  assert.strictEqual(SM.paidHours(s[0]), null);
+});
+
+test('an open shift is closed by the next day; the next day starts fresh', () => {
+  const s = SM.buildShifts([ev('E3', 'in', 8, '08:00'), ev('E3', 'in', 9, '08:05'), ev('E3', 'out', 9, '16:00')]);
+  assert.strictEqual(s.length, 2);
+  assert.strictEqual(s[0].date, '2026-12-08');
+  assert.strictEqual(SM.shiftStatus(s[0]), 'Incomplete – No entry');
+  assert.strictEqual(s[1].date, '2026-12-09');
+});
+
+test('break start without In shows In as No entry', () => {
+  const s = SM.buildShifts([ev('E4', 'break_start', 10, '12:00'), ev('E4', 'break_end', 10, '12:30'), ev('E4', 'out', 10, '17:00')]);
+  assert.strictEqual(s.length, 1);
+  assert.strictEqual(SM.shiftCells(s[0]).in, 'No entry');
+});
+
+test('a second break is kept as an extra tap, not overwriting the first', () => {
+  const s = SM.buildShifts([ev('E5', 'in', 11, '08:00'), ev('E5', 'break_start', 11, '12:00'), ev('E5', 'break_end', 11, '12:30'),
+                            ev('E5', 'break_start', 11, '14:00'), ev('E5', 'out', 11, '16:00')]);
+  assert.strictEqual(s[0].extra.length, 1);
+  assert.strictEqual(SM.paidHours(s[0]), 7.5);
+});
+
+test('manager-corrected out time -> Edited by manager, original kept', () => {
+  const s = SM.buildShifts([ev('E6', 'in', 8, '09:00'), ev('E6', 'break_start', 8, '13:00'), ev('E6', 'break_end', 8, '13:30'),
+                            ev('E6', 'out', 8, '17:00', { edited: true, original: '(added by manager)', note: 'Forgot to clock out' })]);
+  assert.strictEqual(SM.shiftStatus(s[0]), 'Edited by manager');
+  assert.strictEqual(s[0].edited.out.original, '(added by manager)');
+  assert.deepStrictEqual([...s[0].notes], ['Forgot to clock out']);
+  assert.strictEqual(SM.paidHours(s[0]), 7.5);
+});
+
+test('unknown actions and missing times are ignored', () => {
+  const s = SM.buildShifts([ev('E7', 'lunch', 7, '12:00'), { event_id: 'x', emp_id: 'E7', action: 'in', time: null }]);
+  assert.strictEqual(s.length, 0);
+});
+
+// ------------------------------------------------------------------ PIN hash
+test('PIN hash matches Node and browser SHA-256 hex', async () => {
+  const toSigned = (buf) => Array.from(buf).map((b) => (b > 127 ? b - 256 : b));   // like Apps Script bytes
+  const appsScriptLike = (s) => toSigned(crypto.createHash('sha256').update(s, 'utf8').digest());
+  const h = SM.pinHash(appsScriptLike, '12345678', 'E001', ' 0420 ');
+  const expect = crypto.createHash('sha256').update('12345678:E001:0420').digest('hex');
+  assert.strictEqual(h, expect);
+  const web = Buffer.from(await crypto.webcrypto.subtle.digest('SHA-256', new TextEncoder().encode('12345678:E001:0420'))).toString('hex');
+  assert.strictEqual(h, web);
+});
+
+// ------------------------------------------------------------------ report model (sample week)
+test('report model for the sample week', () => {
+  const evs = [
+    ev('E001', 'in', 7, '07:58'), ev('E001', 'break_start', 7, '12:02'), ev('E001', 'break_end', 7, '12:32'), ev('E001', 'out', 7, '16:05'),
+    ev('E002', 'in', 7, '11:02'), ev('E002', 'no_break', 7, '14:30'), ev('E002', 'out', 7, '14:30'),
+    ev('E006', 'in', 8, '08:00'), ev('E006', 'break_start', 8, '12:00'), ev('E006', 'break_end', 8, '12:30'),
+    ev('E005', 'in', 8, '09:00'), ev('E005', 'break_start', 8, '13:00'), ev('E005', 'break_end', 8, '13:30'),
+    ev('E005', 'out', 8, '17:00', { edited: true, original: '(added by manager)', note: 'Forgot to clock out' }),
+    ev('E003', 'in', 10, '08:30'), ev('E003', 'break_start', 10, '12:44'), ev('E003', 'out', 10, '16:30'),
+    ev('E001', 'in', 13, '10:00'), ev('E001', 'break_start', 13, '13:00'), ev('E001', 'break_end', 13, '13:30'), ev('E001', 'out', 13, '16:00'),
+  ];
+  const shifts = SM.buildShifts(evs);
+  const employees = [['E001', 'Aroha Ngata'], ['E002', 'Ben Carter'], ['E003', 'Priya Shah'], ['E004', 'Sam Wilson'],
+                     ['E005', 'Mele Tupou'], ['E006', 'Tom Reid']].map(([id, name]) => ({ id, name, active: true }));
+  const audit = [{ changedAt: nz(9, '09:12'), emp_id: 'E005', field: 'Out time', oldValue: '(added by manager)',
+                   newValue: nz(8, '17:00'), by: 'manager@example.com', reason: 'Forgot to clock out' }];
+  const model = R.buildReportModel({ SM, employees, shifts, audit,
+    meta: { shopName: '[SHOP NAME]', weekLabel: 'Mon 7 Dec – Sun 13 Dec 2026', generatedLabel: 'Sun 13 Dec 2026, 10:03 pm', version: 1 } });
+  assert.deepStrictEqual([...model.sheets.map((s) => s.name)], ['Summary', 'Daily log', 'Exceptions', 'Audit log']);
+  assert.deepStrictEqual([...model.dailyLogRange], [12, 12 + shifts.length - 1]);
+
+  // expected values for the xlsx check
+  const expected = shifts.map((s) => ({ emp: s.emp_id, date: s.date, paid: SM.paidHours(s), status: SM.shiftStatus(s) }));
+  const replacer = function (k, v) { return this[k] instanceof Date ? { $t: this[k].toISOString() } : v; };
+  fs.writeFileSync(path.join(__dirname, 'model_sample.json'), JSON.stringify({ model, expected }, replacer, 1));
+});
+
+test('no frozen row/column boundary cuts through a merged range (Google Sheets refuses that)', () => {
+  const evs = [ev('E1', 'in', 7, '08:00'), ev('E1', 'out', 7, '12:00')];
+  for (const version of [1, 2]) {
+    const model = R.buildReportModel({ SM, employees: [{ id: 'E1', name: 'A', active: true }], shifts: SM.buildShifts(evs), audit: [],
+      meta: { shopName: 'S', weekLabel: 'W', generatedLabel: 'G', version } });
+    for (const sh of model.sheets) {
+      const fr = (sh.freeze && sh.freeze.rows) || 0, fc = (sh.freeze && sh.freeze.cols) || 0;
+      for (const [r, c, nr, nc] of sh.merges || []) {
+        const cutsCols = fc > 0 && c <= fc && c + nc - 1 > fc;
+        const cutsRows = fr > 0 && r <= fr && r + nr - 1 > fr;
+        assert.ok(!cutsCols && !cutsRows, `${sh.name} v${version}: merge ${[r, c, nr, nc]} crosses freeze ${fr}x${fc}`);
+      }
+    }
+  }
+});
+
+test('the whole test-data week loaded twice still gives 5 shifts (duplicates become extra taps)', () => {
+  const taps = [['T01', 7, 'in', '08:00'], ['T01', 7, 'break_start', '12:00'], ['T01', 7, 'break_end', '12:30'], ['T01', 7, 'out', '16:30'],
+    ['T02', 7, 'in', '11:00'], ['T02', 7, 'no_break', '14:30'], ['T02', 7, 'out', '14:30'],
+    ['T03', 7, 'in', '08:30'], ['T03', 7, 'break_start', '12:45'], ['T03', 7, 'break_end', '13:15'],
+    ['T04', 8, 'in', '09:00'], ['T04', 8, 'break_start', '13:00'], ['T04', 8, 'break_end', '13:30'], ['T04', 8, 'out', '17:00'],
+    ['T01', 8, 'in', '08:00'], ['T01', 8, 'break_start', '12:00'], ['T01', 8, 'break_end', '12:30'], ['T01', 8, 'out', '16:00']];
+  const once = taps.map((t) => ev(t[0], t[2], t[1], t[3]));
+  const twice = once.concat(taps.map((t) => ev(t[0], t[2], t[1], t[3])));
+  for (const evs of [once, twice]) {
+    const s = SM.buildShifts(evs);
+    assert.strictEqual(s.length, 5);
+    assert.strictEqual(s.filter((x) => SM.shiftStatus(x).startsWith('Incomplete')).length, 1);
+    assert.deepStrictEqual([...s.map((x) => SM.paidHours(x)).filter((x) => x !== null)].sort(), [3.5, 7.5, 7.5, 8].sort());
+  }
+});
+
+test('a genuine second shift the same day (more than 2 minutes later) is still its own shift', () => {
+  const s = SM.buildShifts([ev('E9', 'in', 9, '08:00'), ev('E9', 'no_break', 9, '11:00'), ev('E9', 'out', 9, '11:00'),
+                            ev('E9', 'in', 9, '15:00'), ev('E9', 'no_break', 9, '18:00'), ev('E9', 'out', 9, '18:00')]);
+  assert.strictEqual(s.length, 2);
+  assert.deepStrictEqual([SM.paidHours(s[0]), SM.paidHours(s[1])], [3, 3]);
+});
+
+test('"no break" sorted after Out (same moment) still marks that shift as No break', () => {
+  const t = nz(15, '14:30');
+  const s = SM.buildShifts([ev('E8', 'in', 15, '11:00'),
+    { event_id: 'o', emp_id: 'E8', action: 'out', time: t }, { event_id: 'nb', emp_id: 'E8', action: 'no_break', time: new Date(+t + 500) }]);
+  assert.strictEqual(s.length, 1);
+  assert.strictEqual(SM.shiftStatus(s[0]), 'No break');
+  assert.strictEqual(SM.paidHours(s[0]), 3.5);
+});

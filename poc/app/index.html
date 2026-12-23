@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#16181D">
+<title>ShiftMate test</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, Arial, sans-serif; background: #F5F4EF; color: #16181D; }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 16px 24px; background: #16181D; color: #fff; }
+  header h1 { margin: 0; font-size: 22px; }
+  #net { padding: 6px 14px; border-radius: 999px; font-weight: 700; font-size: 15px; }
+  #net.on { background: #DDF1EE; color: #0B5B55; } #net.off { background: #FEE2E2; color: #991B1B; }
+  main { padding: 24px; display: grid; gap: 18px; max-width: 900px; margin: 0 auto; }
+  .card { background: #fff; border-radius: 16px; padding: 20px; }
+  label { display: block; font-weight: 600; margin: 10px 0 6px; }
+  input, select { width: 100%; height: 48px; font-size: 17px; border: 1px solid #D8D5CC; border-radius: 10px; padding: 0 12px; }
+  .row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  button { height: 72px; font-size: 19px; font-weight: 700; border: none; border-radius: 16px; background: #0F766E; color: #fff; }
+  button.secondary { background: #fff; color: #16181D; border: 2px solid #16181D; height: 52px; font-size: 16px; }
+  .stats { display: flex; gap: 24px; font-size: 17px; flex-wrap: wrap; }
+  .stats b { font-size: 26px; display: block; }
+  #log { font: 13px/1.5 ui-monospace, monospace; max-height: 220px; overflow: auto; background: #F5F4EF; padding: 10px; border-radius: 10px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>ShiftMate — offline test</h1>
+  <span id="net">…</span>
+</header>
+<main>
+  <section id="setup" class="card hidden" aria-labelledby="setup-h">
+    <h2 id="setup-h" style="margin-top:0">Connect to Google</h2>
+    <label for="url">Web app link</label>
+    <input id="url" placeholder="https://script.google.com/macros/s/.../exec">
+    <label for="key">Pairing key</label>
+    <input id="key" inputmode="numeric">
+    <label for="device">Device name</label>
+    <input id="device" value="Shop tablet">
+    <p><button id="save" type="button">Save and test</button></p>
+  </section>
+
+  <section id="app" class="card hidden" aria-labelledby="tap-h">
+    <h2 id="tap-h" style="margin-top:0">Tap test</h2>
+    <label for="who">Employee</label>
+    <select id="who"><option>Test Person A</option><option>Test Person B</option><option>Test Person C</option></select>
+    <div class="row" style="margin-top:16px">
+      <button type="button" data-action="in">In</button>
+      <button type="button" data-action="break_start">Break start</button>
+      <button type="button" data-action="break_end">Break end</button>
+      <button type="button" data-action="out">Out</button>
+    </div>
+  </section>
+
+  <section id="status" class="card hidden" aria-label="Sync status">
+    <div class="stats">
+      <div>Waiting to send<b id="pending">0</b></div>
+      <div>Sent this session<b id="sent">0</b></div>
+      <div>Last sync<b id="last" style="font-size:17px">—</b></div>
+      <div>Storage<b id="persist" style="font-size:17px">—</b></div>
+    </div>
+    <p style="display:flex;gap:12px"><button id="sync" class="secondary" type="button">Sync now</button>
+      <button id="reset" class="secondary" type="button">Change connection</button></p>
+    <div id="log" aria-live="polite"></div>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

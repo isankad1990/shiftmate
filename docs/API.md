@@ -1,0 +1,64 @@
+# ShiftMate API (tablet ↔ Google Apps Script web app)
+
+Base URL: the web app URL from **ShiftMate › Show tablet connection details** (`https://script.google.com/macros/s/…/exec`).
+The same menu shows the **pairing key** (8 digits). Both are entered once on the tablet (manager screen).
+
+Apps Script answers every request with a **302 redirect** to `script.googleusercontent.com`, whose response carries
+`Access-Control-Allow-Origin: *`. Use `fetch(..., { redirect: 'follow' })` (the default). Never send custom headers.
+
+## GET `?key=<pairingKey>` — health check
+```json
+{ "ok": true, "serverTime": "2026-12-24T01:00:00.000Z" }
+```
+
+## GET `?key=<pairingKey>&op=bootstrap`
+Call at start-up, every 10 minutes, and on the `online` event. Cache the result in IndexedDB.
+```json
+{
+  "ok": true,
+  "serverTime": "2026-12-24T01:00:00.000Z",
+  "shopName": "Sunrise Café",
+  "employees": [
+    { "id": "E001", "name": "Aroha Ngata", "manager": true,  "pinHash": "9f2c…(64 hex)" },
+    { "id": "E002", "name": "Ben Carter",  "manager": false, "pinHash": "…" }
+  ],
+  "today": [
+    { "event_id": "uuid", "emp_id": "E001", "action": "in", "time": "2026-12-23T19:58:00.000Z" }
+  ]
+}
+```
+- Only **active** employees with a valid 4-digit PIN are returned.
+- `pinHash = lowercase hex SHA-256 of  pairingKey + ":" + id + ":" + pin`.
+- `today` = taps already on the server for today (shop time). Merge with local unsynced events to show who is working.
+
+## POST (body = JSON string, sent as text/plain)
+```json
+{
+  "key": "12345678",
+  "device": "Shop tablet",
+  "events": [
+    { "event_id": "uuid", "emp_id": "E001", "action": "in", "tablet_time": "2026-12-23T19:58:00.000Z" }
+  ],
+  "status": { "pending": 0, "oldest": null, "persisted": true, "version": "1.0.0" }
+}
+```
+Response:
+```json
+{ "ok": true, "accepted": ["uuid", "…"], "inserted": 1 }
+```
+- `action` ∈ `in`, `break_start`, `break_end`, `no_break`, `out`.
+- `accepted` lists every event_id the server now holds (new **or already stored**). Delete exactly those locally.
+- `events: []` with `status` is a valid heartbeat.
+- Errors: `{ "ok": false, "error": "bad key" | "bad json" }` → keep events, show "Connection problem" to the manager only.
+
+## Next-action rules (tablet)
+From the employee's events today (server `today` + local outbox, sorted by time), the last action decides:
+
+| Last action today | Main button | Secondary |
+|---|---|---|
+| none, or `out` | **In** | — |
+| `in` | **Start break** | **Clock out without a break** (→ confirm → `no_break` + `out`) |
+| `break_start` | **End break** | — |
+| `break_end` | **Out** | — |
+
+A second shift on the same day after `out` is allowed (button shows **In** again).

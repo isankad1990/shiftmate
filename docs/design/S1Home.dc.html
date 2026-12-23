@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Stage 1 — Kiosk home</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+a{color:inherit;text-decoration:none}a:hover{color:inherit}
+</style>
+</helmet>
+<div style="width:1280px;height:800px;box-sizing:border-box;background:#F5F4EF;font-family:Inter,system-ui,sans-serif;color:#16181D;display:flex;flex-direction:column">
+  <header style="display:flex;align-items:center;justify-content:space-between;padding:22px 40px;background:#16181D;color:#FFFFFF">
+    <div style="display:flex;align-items:center;gap:14px;width:320px">
+      <div style="width:48px;height:48px;border-radius:14px;background:#0F766E;display:flex;align-items:center;justify-content:center">
+        <svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>
+      </div>
+      <div>
+        <div style="font-family:'Space Grotesk',sans-serif;font-size:22px;font-weight:700">ShiftMate</div>
+        <div style="font-size:14px;color:#C9CCD3">[SHOP NAME] · Time clock</div>
+      </div>
+    </div>
+    <div style="text-align:center">
+      <div style="font-family:'Space Grotesk',sans-serif;font-size:46px;font-weight:600;line-height:1">12:52 pm</div>
+      <div style="font-size:15px;color:#C9CCD3;margin-top:6px">Wednesday 9 December</div>
+    </div>
+    <div style="width:320px;display:flex;justify-content:flex-end">
+      <a href="S1AdminRecords.dc.html" aria-label="Manager login" style="height:52px;padding:0 18px;border-radius:14px;border:1px solid #4A4F5A;display:flex;align-items:center;gap:10px;font-size:15px;color:#E6E8EC">
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>
+        Manager
+      </a>
+    </div>
+  </header>
+
+  <div role="status" style="display:flex;align-items:center;gap:14px;background:#FEF3C7;border-bottom:2px solid #F3C66B;padding:12px 40px;font-size:16px;color:#7A3410">
+    <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8.5a15 15 0 0 1 20 0"></path><path d="M5.5 12a10 10 0 0 1 13 0"></path><path d="M9 15.5a5 5 0 0 1 6 0"></path><path d="M3 3l18 18"></path></svg>
+    <span><strong>Wi-Fi is down.</strong> Keep using the tablet as normal — times are saved here and 3 entries will sync when Wi-Fi is back.</span>
+  </div>
+
+  <main style="flex:1;padding:26px 40px 20px;display:flex;flex-direction:column;gap:20px">
+    <div style="display:flex;align-items:baseline;justify-content:space-between">
+      <h1 style="margin:0;font-family:'Space Grotesk',sans-serif;font-size:34px;font-weight:700">Tap your name</h1>
+      <div style="font-size:16px;color:#5B6070">3 working now · 1 on break</div>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px">
+      <sc-for list="{{staff}}" as="s" hint-placeholder-count="6">
+        <a href="S1Pin.dc.html" style="background:#FFFFFF;border-radius:20px;padding:20px 22px;display:flex;align-items:center;gap:18px;min-height:140px;box-sizing:border-box;border:{{s.border}}">
+          <div style="width:68px;height:68px;border-radius:50%;background:{{s.avatarBg}};color:#FFFFFF;font-family:'Space Grotesk',sans-serif;font-size:24px;font-weight:700;display:flex;align-items:center;justify-content:center;flex-shrink:0">{{s.initials}}</div>
+          <div style="display:flex;flex-direction:column;gap:8px;min-width:0">
+            <div style="font-size:23px;font-weight:600">{{s.name}}</div>
+            <div style="align-self:flex-start;font-size:15px;font-weight:600;padding:6px 12px;border-radius:999px;background:{{s.chipBg}};color:{{s.chipFg}}">{{s.status}}</div>
+          </div>
+        </a>
+      </sc-for>
+    </div>
+  </main>
+
+  <footer style="display:flex;gap:32px;padding:14px 40px;border-top:1px solid #E2E0D8;font-size:14px;color:#5B6070">
+    <div style="display:flex;align-items:center;gap:8px"><span style="width:10px;height:10px;border-radius:50%;background:#B45309"></span>Last synced 11:42 am · 3 waiting</div>
+    <div style="display:flex;align-items:center;gap:8px"><span style="width:10px;height:10px;border-radius:50%;background:#0F766E"></span>Weekly report: Sunday 10:00 pm to [OWNER EMAIL]</div>
+  </footer>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const work = { chipBg: '#DDF1EE', chipFg: '#0B5B55', border: '2px solid #FFFFFF', avatarBg: '#0F766E' };
+    const brk = { chipBg: '#FEF3C7', chipFg: '#8A3A0B', border: '2px solid #F3C66B', avatarBg: '#B45309' };
+    const idle = { chipBg: '#EEEDE8', chipFg: '#4B5060', border: '2px solid #FFFFFF', avatarBg: '#6B7080' };
+    return {
+      staff: [
+        { name: 'Aroha Ngata', initials: 'AN', status: 'Working · in 7:58 am', ...work },
+        { name: 'Sam Wilson', initials: 'SW', status: 'On break · since 12:40 pm', ...brk },
+        { name: 'Priya Shah', initials: 'PS', status: 'Working · in 8:31 am', ...work },
+        { name: 'Ben Carter', initials: 'BC', status: 'Working · in 11:02 am', ...work },
+        { name: 'Mele Tupou', initials: 'MT', status: 'Not in yet', ...idle },
+        { name: 'Tom Reid', initials: 'TR', status: 'Finished · out 11:30 am', ...idle }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

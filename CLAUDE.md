@@ -1,0 +1,65 @@
+# ShiftMate — staff time clock for a small NZ shop (Stage 1)
+
+Read this file first, then `docs/PLAN.md`, `docs/API.md` and `docs/UI-SPEC.md`.
+
+## What we are building
+A **very simple tablet time clock** for one shop (≤10 staff, NZ, shop closes before 7 pm).
+Staff tap their name, enter a 4-digit PIN, and record **In → Break start → Break end → Out**
+(one main/meal break per shift; a short shift may clock out with **No break** after a confirm).
+Every **Sunday 10:00 pm (Pacific/Auckland)** the backend emails a weekly .xlsx report (Mon–Sun)
+to the owner and saves a copy to Google Drive. **The tablet must keep working with no Wi-Fi.**
+
+## Architecture (decided — do not change without asking Isanka)
+- **`app/` — the staff tablet app: an installable PWA (plain HTML/CSS/JS, no framework, no build step).**
+  Hosted on Netlify (static, HTTPS). Installed from Chrome on a Samsung Galaxy Tab A11+ (11", landscape),
+  locked with Android app pinning. Must open and work fully offline.
+- **`backend/` — Google Apps Script bound to the owner's Google Sheet** (already built, tested and
+  running in Isanka's test Sheet). Deployed as a web app (Execute as: Me, Access: Anyone).
+  The Sheet *is* the admin panel: Employees, Time log (managers correct times here), Settings, Reports, Audit, Tablet status.
+- **`poc/` — proof-of-concept that proved the offline approach.** Reference only; the new app replaces it.
+  `poc/app/app.js` has the working IndexedDB outbox + sync loop to build on.
+
+## Non-negotiable rules for the tablet app
+1. **Write locally first.** Every tap becomes an event `{event_id: crypto.randomUUID(), emp_id, action, tablet_time}`
+   saved to IndexedDB *before* any network call. The UI never waits for the network.
+2. **At-least-once + idempotent.** Re-send until the server lists the `event_id` in `accepted`; only then delete it
+   locally. The server dedupes by `event_id`, so re-sending is always safe.
+3. **POST as a plain string body** (`fetch(url, {method:'POST', body: JSON.stringify(...)})` → `text/plain`).
+   Never set `Content-Type: application/json` or custom headers: Apps Script cannot answer a CORS preflight.
+4. **Sync triggers:** after each tap, on the `online` event, every 30 s, and **again immediately after a sync
+   if the outbox is still not empty** (POC bug: taps made during a sync waited 30 s). Send events sorted by `tablet_time`.
+5. **`no_break` is sent with `tablet_time` 1 ms *before* the matching `out`.**
+6. **Offline start-up:** a service worker caches the app shell; the employee list (with PIN hashes) and today's
+   taps are cached in IndexedDB from the last `bootstrap`, so PIN checks and "who is working" work offline.
+7. **PINs never stored in plain text on the tablet.** Compare `sha256hex(pairingKey + ':' + empId + ':' + pin)`
+   (WebCrypto) with `pinHash` from bootstrap. 3 wrong tries → that employee's sign-in locked for 1 minute.
+8. **Heartbeat:** every 5 min (and with every sync) send `status {pending, oldest, persisted, version}`.
+   Call `navigator.storage.persist()` at start-up and report the result.
+9. Bump `CACHE_VERSION` in `sw.js` on every release so tablets pick up the new version.
+10. Staff UI is simple and large: touch targets ≥ 64 px, no sync logs or debug info on staff screens.
+
+## Backend rules
+- `Logic.gs` and `Report.gs` are pure (no Apps Script services) so they run in Node tests. Keep it that way.
+- After changing backend code, run the tests (below). Isanka then pastes the files into Apps Script and must
+  **Deploy › Manage deployments › Edit › New version** for the web app (timers use the latest saved code).
+- Do not change the API (`docs/API.md`) without updating both sides and the tests.
+
+## Commands
+- Backend logic tests: `node --test backend/test/`  (20 tests, all must pass)
+- Report formula check (optional, needs LibreOffice recalc script): `RECALC_PY=/path/recalc.py python3 backend/test/validate_report_xlsx.py`
+- App tests: Playwright end-to-end against a fake Apps Script — start from `poc/test/test_offline_poc.py`
+  (it mimics Apps Script's 302 redirect + CORS header). Put new tests in `tests/`.
+- Local run: `python3 -m http.server 8800 -d app` and open http://localhost:8800 (localhost is a secure context).
+
+## Working with Isanka (the developer)
+- Work **one milestone at a time** from `docs/PLAN.md`. Stop after each milestone, show what changed and the
+  test results, and wait for confirmation before the next.
+- Explain decisions plainly; short Sinhala summaries are welcome for new concepts, keep technical terms in English.
+- Prefer measuring over assuming: write or run a test that proves the behaviour.
+- Verify any claim about browser/Android/Apps Script behaviour (docs or a test) before relying on it.
+- Ask before adding dependencies, a framework or a build step.
+
+## Status (24 Dec 2026)
+- Backend built and verified in real Google: TEST report emailed + saved to Drive with correct totals.
+- POC verified: offline save → sync with no duplicates on desktop Chrome and the Android emulator (Pixel Tablet, API 36).
+- Next: build the staff app (`docs/PLAN.md`, milestone M1).
