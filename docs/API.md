@@ -29,6 +29,8 @@ Call at start-up, every 10 minutes, and on the `online` event. Cache the result 
 ```
 - Only **active** employees with a valid 4-digit PIN are returned.
 - `pinHash = lowercase hex SHA-256 of  pairingKey + ":" + id + ":" + pin`.
+- Test vector: key `12345678`, id `E001`, PIN `0420` → `e24ecf01b1efecdc2409ac58e97aaa0636e93a2303c082559af5f39b67dcd769`.
+- `manager` is a boolean (Employees sheet "Manager" checkbox).
 - `today` = taps already on the server for today (shop time). Merge with local unsynced events to show who is working.
 
 ## POST (body = JSON string, sent as text/plain)
@@ -48,6 +50,8 @@ Response:
 ```
 - `action` ∈ `in`, `break_start`, `break_end`, `no_break`, `out`.
 - `accepted` lists every event_id the server now holds (new **or already stored**). Delete exactly those locally.
+- An event with an unknown `action` is listed in `accepted` but not stored (so it cannot block the outbox).
+- `device` and `status` update the **Tablet status** tab (used for the "tablet offline" email alert, 7 am–7 pm).
 - `events: []` with `status` is a valid heartbeat.
 - Errors: `{ "ok": false, "error": "bad key" | "bad json" }` → keep events, show "Connection problem" to the manager only.
 
