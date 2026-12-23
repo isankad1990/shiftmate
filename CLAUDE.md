@@ -45,7 +45,7 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
 - Do not change the API (`docs/API.md`) without updating both sides and the tests.
 
 ## Commands
-- Backend logic tests: `node --test backend/test/`  (20 tests, all must pass)
+- Backend logic tests: `node --test backend/test/*.test.js`  (20 tests, all must pass)
 - Report formula check (optional, needs LibreOffice recalc script): `RECALC_PY=/path/recalc.py python3 backend/test/validate_report_xlsx.py`
 - App tests: Playwright end-to-end against a fake Apps Script — start from `poc/test/test_offline_poc.py`
   (it mimics Apps Script's 302 redirect + CORS header). Put new tests in `tests/`.
