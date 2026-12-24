@@ -21,6 +21,7 @@ Work one milestone at a time. At the end of each: run the tests, summarise what 
 - The pairing key is the owner's master code: a "Use pairing key" link accepts the 8 digits at any time.
 - Warn if the tablet clock differs from `serverTime` by more than 2 minutes.
 - Notice if any employee has a shift from an earlier day with no Out ("fix it in the Google Sheet").
+- No link to the Google Sheet from the tablet (it would escape Android app pinning): plain text instead.
 - **Done when:** a Playwright test does first setup against the fake Apps Script and shows ✅.
 
 ## M4 — Offline + PWA

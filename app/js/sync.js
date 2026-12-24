@@ -112,6 +112,59 @@ var SMSync = (function () {
   /** CLAUDE.md rule 8: every 5 minutes, even with an empty outbox. */
   function heartbeat() { return syncNow('heartbeat', { force: true }); }
 
+  /** Network failures read as "Failed to fetch"; the manager needs something it can act on. */
+  function friendlyError(err) {
+    var message = err && err.message ? err.message : String(err);
+    if (/failed to fetch|networkerror|load failed/i.test(message)) {
+      return 'Could not reach that link. Check the tablet’s Wi-Fi and the link.';
+    }
+    if (message === 'bad key') return 'The pairing key was not accepted.';
+    if (message === 'bad json') return 'The link answered, but not with ShiftMate.';
+    return message;
+  }
+
+  /**
+   * Setup: check a connection WITHOUT saving it. Both the health check and bootstrap must
+   * pass, so the manager cannot save a link that answers but holds no staff list.
+   */
+  function testConnection(conn) {
+    if (!SMState.looksLikeWebAppUrl(conn.url)) {
+      return Promise.resolve({ ok: false,
+        error: 'That is not the web app link. It should start https://script.google.com/macros/s/ and end /exec.' });
+    }
+    if (!SMState.looksLikePairingKey(conn.key)) {
+      return Promise.resolve({ ok: false, error: 'The pairing key is 8 digits.' });
+    }
+    return health(conn).then(function (reply) {
+      if (!reply || !reply.ok) throw new Error((reply && reply.error) || 'The link did not answer as ShiftMate.');
+      var startedAt = Date.now();
+      return fetchBootstrap(conn).then(function (data) {
+        if (!data || !data.ok) throw new Error((data && data.error) || 'Could not read the staff list.');
+        return { ok: true, data: data, startedAt: startedAt, finishedAt: Date.now() };
+      });
+    }).catch(function (err) {
+      return { ok: false, error: friendlyError(err) };
+    });
+  }
+
+  /** Save a connection that testConnection() has already proved, with its staff list. */
+  function saveConnection(conn, tested) {
+    return SMDb.setConn(conn)
+      .then(function () { return applyBootstrap(tested.data, tested.startedAt, tested.finishedAt); })
+      .then(function () { return { ok: true }; });
+  }
+
+  function applyBootstrap(data, startedAt, finishedAt) {
+    return SMDb.setBootstrap(data, startedAt).then(function () {
+      return SMDb.setSync({
+        lastBootstrapAt: new Date().toISOString(),
+        serverTime: data.serverTime || null,
+        driftMs: SMState.clockDrift(data.serverTime, startedAt, finishedAt),
+        lastError: null,
+      });
+    });
+  }
+
   function refreshBootstrap() {
     return SMDb.getConn().then(function (conn) {
       if (!conn) return { skipped: 'not set up' };
@@ -120,15 +173,11 @@ var SMSync = (function () {
       var startedAt = Date.now();
       return fetchBootstrap(conn).then(function (data) {
         if (!data || !data.ok) throw new Error((data && data.error) || 'server said no');
-        return SMDb.setBootstrap(data, startedAt)
-          .then(function () {
-            return SMDb.setSync({ lastBootstrapAt: new Date().toISOString(),
-                                  serverTime: data.serverTime || null, lastError: null });
-          })
+        return applyBootstrap(data, startedAt, Date.now())
           .then(function () { return { ok: true, employees: (data.employees || []).length }; });
       });
     }).catch(function (err) {
-      return { ok: false, error: err && err.message ? err.message : String(err) };
+      return { ok: false, error: friendlyError(err) };
     }).then(function (result) {
       emit({ reason: 'bootstrap', result: result });
       return result;
@@ -161,6 +210,7 @@ var SMSync = (function () {
     SYNC_EVERY_MS: SYNC_EVERY_MS, HEARTBEAT_EVERY_MS: HEARTBEAT_EVERY_MS,
     BOOTSTRAP_EVERY_MS: BOOTSTRAP_EVERY_MS,
     health: health, fetchBootstrap: fetchBootstrap, postBatch: postBatch, buildStatus: buildStatus,
+    testConnection: testConnection, saveConnection: saveConnection, friendlyError: friendlyError,
     syncNow: syncNow, heartbeat: heartbeat, refreshBootstrap: refreshBootstrap, record: record,
     onChange: onChange, start: start,
   };

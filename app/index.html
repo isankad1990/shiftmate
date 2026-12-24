@@ -57,18 +57,16 @@
   <section class="pin-left">
     <button type="button" class="ghost-btn" id="pin-back">
       <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"></path></svg>
-      Not you? Go back
+      <span id="pin-back-label">Not you? Go back</span>
     </button>
     <div class="pin-id">
       <div class="avatar avatar-lg" id="pin-avatar"></div>
       <h1 id="pin-greeting"></h1>
-      <p class="pin-sub">Enter your 4-digit PIN to record your time.</p>
-      <div class="pin-dots" id="pin-dots" aria-label="0 of 4 digits entered">
-        <span></span><span></span><span></span><span></span>
-      </div>
+      <p class="pin-sub" id="pin-sub">Enter your 4-digit PIN to record your time.</p>
+      <div class="pin-dots" id="pin-dots" aria-label="0 of 4 digits entered"></div>
       <p class="pin-error" id="pin-error" role="alert"></p>
     </div>
-    <div class="pin-help">
+    <div class="pin-help" id="pin-help">
       Forgot your PIN? Ask your manager to reset it.<br>3 wrong tries locks sign-in for 1 minute.
     </div>
   </section>
@@ -157,27 +155,55 @@
   </div>
 </section>
 
-<!-- ============================================================ not connected yet (real setup screen: M3) -->
+<!-- ============================================================ first-time setup / change connection -->
 <section id="screen-setup" class="screen" hidden>
   <header class="topbar">
     <div class="brand">
       <div class="brand-mark">
         <svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>
       </div>
-      <div><div class="brand-name">ShiftMate</div><div class="brand-sub">Time clock</div></div>
+      <div><div class="brand-name">ShiftMate</div><div class="brand-sub">Tablet setup</div></div>
+    </div>
+    <div class="topbar-right">
+      <button type="button" class="ghost-btn" id="setup-cancel" hidden>Cancel</button>
     </div>
   </header>
   <div class="panel">
-    <div class="panel-card">
-      <h1>This tablet is not connected yet</h1>
-      <p>A manager needs to set it up with the web app link and the pairing key from
-         <strong>ShiftMate › Show tablet connection details</strong> in the Google Sheet.</p>
+    <div class="panel-card setup-card">
+      <h1 id="setup-title">Connect this tablet</h1>
+      <p>In the Google Sheet, open <strong>ShiftMate &rsaquo; Show tablet connection details</strong>
+         and copy the two values from there.</p>
+
+      <div class="field">
+        <label class="field-label" for="setup-url">Web app link</label>
+        <input id="setup-url" type="url" inputmode="url" autocomplete="off" spellcheck="false"
+               placeholder="https://script.google.com/macros/s/&hellip;/exec">
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="setup-key">Pairing key</label>
+        <div class="field-row">
+          <input id="setup-key" type="password" inputmode="numeric" maxlength="8"
+                 autocomplete="off" placeholder="8 digits">
+          <button type="button" class="chip-btn" id="setup-key-show" aria-pressed="false">Show</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="setup-device">Device name</label>
+        <input id="setup-device" type="text" autocomplete="off" maxlength="40" value="Shop tablet">
+      </div>
+
+      <div class="result" id="setup-result" role="status" hidden></div>
+
+      <button type="button" class="primary-btn btn-block" id="setup-save">Save and test</button>
+      <p class="muted small">Nothing is saved until the link and the key both work.</p>
     </div>
   </div>
 </section>
 
-<!-- ============================================================ manager (M3) -->
-<section id="screen-manager" class="screen" hidden>
+<!-- ============================================================ manager sign-in -->
+<section id="screen-manager-signin" class="screen" hidden>
   <header class="topbar">
     <div class="brand">
       <div class="brand-mark">
@@ -186,16 +212,71 @@
       <div><div class="brand-name">Manager</div><div class="brand-sub">ShiftMate</div></div>
     </div>
     <div class="topbar-right">
-      <button type="button" class="ghost-btn" id="manager-close">Close</button>
+      <button type="button" class="ghost-btn" id="signin-close">Close</button>
     </div>
   </header>
-  <div class="panel">
-    <div class="panel-card">
-      <h1>Manager tools</h1>
-      <p>Connection status, Sync now, Refresh staff list and Change connection arrive in the next release.
-         Staff and times are edited in the Google Sheet.</p>
+  <main class="home-main">
+    <div class="home-head"><h1>Who is signing in?</h1></div>
+    <div class="staff-grid" id="manager-grid"></div>
+    <p class="muted" id="manager-none" hidden>
+      No one in the Google Sheet is marked as a manager. Use the pairing key instead.
+    </p>
+    <button type="button" class="link-btn" id="use-pairing-key">Use pairing key</button>
+  </main>
+</section>
+
+<!-- ============================================================ manager panel -->
+<section id="screen-manager" class="screen" hidden>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">
+        <svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>
+      </div>
+      <div><div class="brand-name">Manager</div><div class="brand-sub" id="manager-shop">ShiftMate</div></div>
     </div>
-  </div>
+    <div class="topbar-right">
+      <button type="button" class="light-btn" id="manager-close">Close</button>
+    </div>
+  </header>
+
+  <main class="manager-main">
+    <section class="card">
+      <h2>This tablet</h2>
+      <dl class="status-list" id="manager-status"></dl>
+    </section>
+
+    <section class="manager-side">
+      <div class="notice notice-warn" id="manager-drift" role="status" hidden></div>
+      <div class="notice notice-warn" id="manager-open-shifts" role="status" hidden></div>
+      <div class="notice notice-bad" id="manager-error" role="status" hidden></div>
+
+      <div class="manager-actions">
+        <button type="button" class="outline-btn" id="manager-sync">Sync now</button>
+        <button type="button" class="outline-btn" id="manager-refresh">Refresh staff list</button>
+        <button type="button" class="outline-btn" id="manager-notify">Allow notifications</button>
+        <button type="button" class="outline-btn" id="manager-change">Change connection</button>
+      </div>
+      <div class="result" id="manager-result" role="status" hidden></div>
+
+      <p class="muted small">Staff, PINs and times are edited in the ShiftMate Google Sheet.</p>
+    </section>
+  </main>
+</section>
+
+<!-- ============================================================ change connection, with entries still waiting -->
+<section id="screen-change-conn" class="screen overlay" hidden>
+  <section class="dialog" role="dialog" aria-modal="true" aria-labelledby="cc-title">
+    <div class="dialog-icon">
+      <svg aria-hidden="true" width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#B45309" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v5"></path><path d="M12 17h.01"></path><path d="M10.3 3.9 2.4 18a1.8 1.8 0 0 0 1.6 2.7h16a1.8 1.8 0 0 0 1.6-2.7L13.7 3.9a1.8 1.8 0 0 0-3.4 0z"></path></svg>
+    </div>
+    <h1 id="cc-title">Change the connection?</h1>
+    <p id="cc-body"></p>
+    <div class="dialog-note">Nothing waiting is deleted — it will be sent to whichever Sheet is connected.</div>
+    <div class="dialog-actions">
+      <button type="button" class="outline-btn" id="cc-back">Go back</button>
+      <button type="button" class="dark-btn" id="cc-go">Change anyway</button>
+    </div>
+  </section>
 </section>
 
 <script src="js/version.js"></script>
@@ -204,6 +285,7 @@
 <script src="js/db.js"></script>
 <script src="js/sync.js"></script>
 <script src="js/ui.js"></script>
+<script src="js/manager.js"></script>
 <script src="js/app.js"></script>
 </body>
 </html>

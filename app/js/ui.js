@@ -11,8 +11,15 @@ var SMUi = (function () {
   var PIN_IDLE_MS = 30 * 1000;        // PIN screen: 30 s with no input -> Home
   var DAY_IDLE_MS = 20 * 1000;        // My day: 20 s idle -> Home
   var CONFIRM_MS = 2 * 1000;          // "Break started 12:40 pm" -> Home
+  var MANAGER_IDLE_MS = 60 * 1000;    // manager screens: 60 s idle -> Home
 
-  var SCREENS = ['home', 'pin', 'day', 'nobreak', 'confirm', 'setup', 'manager'];
+  var SCREENS = ['home', 'pin', 'day', 'nobreak', 'confirm', 'setup', 'manager',
+                 'manager-signin', 'change-conn'];
+
+  var LOCK_PAIRING = '__pairing__';   // the pairing key has no employee of its own
+  var LOCK_ICON = '<svg width="54" height="54" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+    '<rect x="4" y="11" width="16" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>';
 
   var ICON = {
     in: '<svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4h4v16h-4"></path><path d="M10 8l4 4-4 4"></path><path d="M14 12H3"></path></svg>',
@@ -25,13 +32,17 @@ var SMUi = (function () {
   var view = {
     screen: null,
     empId: null,
+    mode: 'staff',        // 'staff' | 'manager' | 'pairing'
+    lockKey: null,        // which lockout counter this keypad is using
+    pinLength: 4,
     digits: '',
     busy: false,          // a tap is being recorded: ignore everything else
     locked: false,
   };
 
   // the last data read from IndexedDB
-  var data = { shopName: '', employees: [], events: [], pending: 0, oldest: null, lastSyncAt: null, locks: {} };
+  var data = { shopName: '', employees: [], events: [], allEvents: [], pending: 0, oldest: null,
+               lastSyncAt: null, sync: {}, persisted: false, device: '', locks: {} };
 
   var timers = { idle: null, confirm: null, lock: null };
 
@@ -43,8 +54,9 @@ var SMUi = (function () {
     SCREENS.forEach(function (s) { $('screen-' + s).hidden = (s !== name); });
     view.screen = name;
     clearTimeout(timers.idle);
-    if (name === 'pin') armIdle(PIN_IDLE_MS);
+    if (name === 'pin' || name === 'manager-signin') armIdle(PIN_IDLE_MS);
     if (name === 'day' || name === 'nobreak') armIdle(DAY_IDLE_MS);
+    if (name === 'manager' || name === 'change-conn') armIdle(MANAGER_IDLE_MS);
   }
 
   function armIdle(ms) {
@@ -54,12 +66,16 @@ var SMUi = (function () {
 
   /** Any touch or key press on the PIN and My day screens postpones the idle timeout. */
   function pokeIdle() {
-    if (view.screen === 'pin') armIdle(PIN_IDLE_MS);
+    if (view.screen === 'pin' || view.screen === 'manager-signin') armIdle(PIN_IDLE_MS);
     else if (view.screen === 'day' || view.screen === 'nobreak') armIdle(DAY_IDLE_MS);
+    else if (view.screen === 'manager' || view.screen === 'change-conn') armIdle(MANAGER_IDLE_MS);
   }
 
   function goHome() {
     view.empId = null;
+    view.mode = 'staff';
+    view.lockKey = null;
+    view.pinLength = 4;
     view.digits = '';
     view.busy = false;
     clearTimeout(timers.lock);
@@ -69,15 +85,22 @@ var SMUi = (function () {
 
   // ------------------------------------------------------------------ data
   function reload() {
-    return Promise.all([SMDb.getBootstrap(), SMDb.allEvents(), SMDb.getSync(), SMDb.getLocks()])
+    return Promise.all([SMDb.getBootstrap(), SMDb.allEvents(), SMDb.getSync(),
+                        SMDb.getLocks(), SMDb.getPersisted(), SMDb.getConn()])
       .then(function (r) {
         var boot = r[0] || {}, outbox = r[1], sync = r[2], locks = r[3];
+        data.device = (r[5] && r[5].device) || '';
         data.shopName = boot.shopName || '';
         data.employees = boot.employees || [];
-        data.events = SMState.todayOnly(SMState.merge(boot.today, outbox), new Date());
+        // allEvents keeps earlier days for the manager's "never clocked out" notice;
+        // the staff screens only ever see today
+        data.allEvents = SMState.merge(boot.today, outbox);
+        data.events = SMState.todayOnly(data.allEvents, new Date());
         data.pending = outbox.length;
         data.oldest = outbox.length ? outbox[0].tablet_time : null;
         data.lastSyncAt = sync.lastSyncAt;
+        data.sync = sync;
+        data.persisted = r[4];
         data.locks = locks;
         return data;
       });
@@ -136,7 +159,7 @@ var SMUi = (function () {
 
       tile.appendChild(avatar);
       tile.appendChild(body);
-      tile.addEventListener('click', function () { openPin(emp.id); });
+      tile.addEventListener('click', function () { openPin(emp.id, 'staff'); });
       grid.appendChild(tile);
     });
 
@@ -174,30 +197,67 @@ var SMUi = (function () {
   }
 
   // ------------------------------------------------------------------ PIN
-  function openPin(empId) {
-    var emp = employee(empId);
-    if (!emp) return;
-    view.empId = empId;
+  /**
+   * One keypad, three jobs: a staff 4-digit PIN, a manager's own 4-digit PIN, and the
+   * owner's 8-digit pairing key. All three go through the same 3-strikes lockout, which
+   * is stored per lock key — the pairing key has no employee, so it uses LOCK_PAIRING.
+   */
+  function openPin(empId, mode) {
+    view.mode = mode || 'staff';
     view.digits = '';
-    text('pin-avatar', SMState.initials(emp.name));
-    text('pin-greeting', 'Kia ora, ' + SMState.firstName(emp.name));
-    renderDots();
+
+    if (view.mode === 'pairing') {
+      view.empId = null;
+      view.lockKey = LOCK_PAIRING;
+      view.pinLength = 8;
+      $('pin-avatar').innerHTML = LOCK_ICON;
+      text('pin-greeting', 'Owner access');
+      text('pin-sub', 'Enter the 8-digit pairing key.');
+      $('pin-help').innerHTML = 'The pairing key is in the Google Sheet, under ' +
+        '<strong>ShiftMate &rsaquo; Show tablet connection details</strong>.' +
+        '<br>3 wrong tries locks this for 1 minute.';
+      text('pin-back-label', 'Go back');
+    } else {
+      var emp = employee(empId);
+      if (!emp) return;
+      view.empId = empId;
+      view.lockKey = empId;
+      view.pinLength = 4;
+      $('pin-avatar').textContent = SMState.initials(emp.name);
+      text('pin-greeting', 'Kia ora, ' + SMState.firstName(emp.name));
+      text('pin-sub', view.mode === 'manager'
+        ? 'Enter your 4-digit PIN to open the manager screen.'
+        : 'Enter your 4-digit PIN to record your time.');
+      $('pin-help').innerHTML = 'Forgot your PIN? Ask your manager to reset it.' +
+        '<br>3 wrong tries locks sign-in for 1 minute.';
+      text('pin-back-label', view.mode === 'manager' ? 'Go back' : 'Not you? Go back');
+    }
+
+    buildDots();
+    setError('');
     refreshLock();
     show('pin');
+  }
+
+  function buildDots() {
+    var dots = $('pin-dots');
+    dots.textContent = '';
+    for (var i = 0; i < view.pinLength; i++) dots.appendChild(document.createElement('span'));
+    renderDots();
   }
 
   function renderDots() {
     var spans = $('pin-dots').children;
     for (var i = 0; i < spans.length; i++) spans[i].className = i < view.digits.length ? 'on' : '';
-    $('pin-dots').setAttribute('aria-label', view.digits.length + ' of 4 digits entered');
-    $('pin-submit').disabled = view.digits.length !== 4 || view.locked;
+    $('pin-dots').setAttribute('aria-label', view.digits.length + ' of ' + view.pinLength + ' digits entered');
+    $('pin-submit').disabled = view.digits.length !== view.pinLength || view.locked;
   }
 
   /** Show the lock, and lift it by itself the second it runs out. */
   function refreshLock() {
     clearTimeout(timers.lock);
     var wasLocked = view.locked;
-    view.locked = SMPin.lockedMsLeft(data.locks, view.empId, Date.now()) > 0;
+    view.locked = SMPin.lockedMsLeft(data.locks, view.lockKey, Date.now()) > 0;
     $('keypad').toggleAttribute('inert', view.locked);
     if (view.locked) {
       setError('Sign-in locked for 1 minute', !wasLocked);
@@ -223,38 +283,50 @@ var SMUi = (function () {
     if (view.locked || view.busy) return;
     if (key === 'clear') { view.digits = ''; renderDots(); return; }
     if (key === 'back') { view.digits = view.digits.slice(0, -1); renderDots(); return; }
-    if (view.digits.length >= 4) return;
+    if (view.digits.length >= view.pinLength) return;
     view.digits += key;
     renderDots();
-    if (view.digits.length === 4) submitPin();        // auto-submit on the 4th digit
+    if (view.digits.length === view.pinLength) submitPin();   // auto-submit on the last digit
+  }
+
+  /** Is what was typed right? The pairing key is checked against the stored key itself. */
+  function checkDigits(digits) {
+    return SMDb.getConn().then(function (conn) {
+      if (view.mode === 'pairing') {
+        return !!conn && SMPin.sameHash(digits, conn.key);
+      }
+      var emp = employee(view.empId);
+      if (!emp) return false;
+      if (view.mode === 'manager' && !emp.manager) return false;
+      return SMPin.verify(SMPin.browserSha256Hex, conn ? conn.key : '', view.empId, digits, emp.pinHash);
+    });
   }
 
   function submitPin() {
-    if (view.locked || view.busy || view.digits.length !== 4) return;
-    var empId = view.empId, pin = view.digits;
-    var emp = employee(empId);
+    if (view.locked || view.busy || view.digits.length !== view.pinLength) return;
+    var mode = view.mode, empId = view.empId, lockKey = view.lockKey, digits = view.digits;
+    var wrongWords = mode === 'pairing' ? 'That pairing key didn’t match' : "That PIN didn't match";
     view.busy = true;
     $('keypad').toggleAttribute('inert', true);
 
-    return SMDb.getConn().then(function (conn) {
-      return SMPin.verify(SMPin.browserSha256Hex, conn ? conn.key : '', empId, pin, emp && emp.pinHash);
-    }).then(function (ok) {
-      var attempt = SMPin.registerAttempt(data.locks, empId, Date.now(), ok);
+    return checkDigits(digits).then(function (ok) {
+      var attempt = SMPin.registerAttempt(data.locks, lockKey, Date.now(), ok);
       data.locks = attempt.locks;
       return SMDb.setLocks(attempt.locks).then(function () { return attempt; });
+    }).catch(function () {
+      return SMPin.registerAttempt(data.locks, lockKey, Date.now(), false);
     }).then(function (attempt) {
       view.busy = false;
       view.digits = '';
-      if (attempt.ok) { setError(''); openDay(empId); return; }
+      if (attempt.ok) {
+        setError('');
+        if (mode === 'staff') openDay(empId);
+        else SMManager.openPanel();
+        return;
+      }
       $('keypad').toggleAttribute('inert', false);
       if (attempt.locked) refreshLock();
-      else { setError("That PIN didn't match"); renderDots(); }
-    }).catch(function () {
-      view.busy = false;
-      view.digits = '';
-      $('keypad').toggleAttribute('inert', false);
-      setError("That PIN didn't match");
-      renderDots();
+      else { setError(wrongWords); renderDots(); }
     });
   }
 
@@ -400,7 +472,10 @@ var SMUi = (function () {
 
   function wire() {
     buildKeypad();
-    $('pin-back').addEventListener('click', goHome);
+    $('pin-back').addEventListener('click', function () {
+      if (view.mode === 'staff') goHome();
+      else SMManager.openSignIn();
+    });
     $('pin-submit').addEventListener('click', submitPin);
     $('day-done').addEventListener('click', goHome);
     $('day-main-btn').addEventListener('click', function () {
@@ -413,8 +488,7 @@ var SMUi = (function () {
     });
     $('nb-back').addEventListener('click', function () { renderDay(); show('day'); });
     $('nb-yes').addEventListener('click', function () { tap('no_break'); });
-    $('btn-manager').addEventListener('click', function () { show('manager'); });
-    $('manager-close').addEventListener('click', goHome);
+    $('btn-manager').addEventListener('click', function () { SMManager.openSignIn(); });
 
     ['pointerdown', 'keydown'].forEach(function (type) {
       document.addEventListener(type, pokeIdle, true);
@@ -439,13 +513,16 @@ var SMUi = (function () {
       if (view.busy) renderConnection();
       else if (view.screen === 'home') renderHome();
       else if (view.screen === 'day') renderDay();
+      else if (view.screen === 'manager') SMManager.renderPanel();
       else renderConnection();
     });
   }
 
   return {
     PIN_IDLE_MS: PIN_IDLE_MS, DAY_IDLE_MS: DAY_IDLE_MS, CONFIRM_MS: CONFIRM_MS,
+    LOCK_PAIRING: LOCK_PAIRING, MANAGER_IDLE_MS: MANAGER_IDLE_MS,
     wire: wire, show: show, goHome: goHome, reload: reload, refresh: refresh,
+    openPin: openPin, employee: employee, armIdle: armIdle,
     renderHome: renderHome, renderConnection: renderConnection, tickClocks: tickClocks,
     view: view, data: data,
   };

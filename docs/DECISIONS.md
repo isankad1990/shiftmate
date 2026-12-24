@@ -64,10 +64,45 @@ to being overruled.
 - **The pairing key is the owner's master code**, offered on the Manager screen as "Use pairing
   key" at any time, not only before first setup. Without it, a shop with no manager-flagged
   employee could not reach the Manager screen at all.
+- **One keypad does staff PINs, manager PINs and the 8-digit pairing key**, with the same
+  3-strikes / 1-minute lockout on all three. The lockout is stored per lock key; the pairing key
+  has no employee, so it uses the reserved id `__pairing__`.
+- **A manager's lockout is the same counter as their staff sign-in**, because it is the same
+  person and the same PIN — three wrong tries anywhere locks both.
 - **The pairing key is stored on the tablet, so a 4-digit PIN could be brute-forced from it.**
   Accepted: offline PIN checks are the whole point, and this is a shop time clock, not a bank.
 - **An employee with no valid 4-digit PIN does not appear on Home**, because `bootstrap` filters
   them out. Accepted; the owner guide (M6) explains it.
+
+## Setup and the manager screens
+
+- **Nothing is saved until the link and the key both work.** "Save and test" runs the health
+  check and then bootstrap, and writes only if both pass — a link that answers but holds no staff
+  list is not a working connection.
+- **The web app link is checked before the network is touched**, so a pasted Sheet link or a
+  `/dev` link gets a plain sentence instead of a confusing network error.
+- **The pairing key field is masked with a Show toggle.** It is the owner's master code, and the
+  tablet sits on a shop counter.
+- **"Change connection" tries a sync first, then warns if anything is still waiting**, and needs
+  a second confirm. Nothing waiting is ever deleted — it simply goes to whichever Sheet is
+  connected next, which is what the warning says.
+- **Changing the connection replaces the cached staff list wholesale**, so another shop's names
+  and taps can never linger on screen.
+- **No link to the Google Sheet anywhere on the tablet.** *(Isanka, M3 — this overrides
+  `docs/UI-SPEC.md` §5, which has been corrected.)* Tapping a link would open Chrome and break out
+  of Android app pinning. The Sheet is named in plain words instead.
+- **The manager panel closes itself after 60 s idle**, and manager sign-in after 30 s like the
+  staff PIN screen, so a panel left open does not sit there all afternoon.
+- **Clock drift is measured against the middle of the bootstrap request**, not its reply, so a
+  slow answer is not mistaken for a wrong clock. Over 2 minutes is worth a warning because a wrong
+  tablet clock silently writes wrong times and nothing else would catch it.
+- **The "never clocked out" notice is built from what the tablet currently holds** — its cached
+  day plus anything still waiting to send. *(judgement call)* `bootstrap` only ever returns today,
+  so the tablet cannot see an older open shift the server already has; the notice therefore catches
+  the stuck-outbox case reliably and the rest only while the data is still cached. Making it
+  complete needs the backend to report open shifts, which would be an API change.
+- **`toDate(null)` is not 1 January 1970.** A missing timestamp now reads as an invalid date, so
+  "how long ago" and the drift check cannot silently report 56 years.
 
 ## Screens
 
@@ -83,8 +118,6 @@ to being overruled.
   online wording is ours — `UI-SPEC` only gives the offline sentence.
 - **The main button is disabled the instant it is pressed, and nothing re-renders while a tap is
   being saved.** A second press on a laggy tablet would otherwise record a second event.
-- **The Manager button opens a placeholder panel until M3** *(judgement call)*, rather than being
-  a dead button on a screen staff use every day.
 - **My day always shows all four steps** (In, Break start, Break end, Out) with "Next" and "—",
   per `S1MyDay`, rather than only the taps recorded so far.
 

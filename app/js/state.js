@@ -13,6 +13,7 @@ var SMState = (function () {
   var ACTIONS = ['in', 'break_start', 'break_end', 'no_break', 'out'];
   var DUP_MS = 2 * 60 * 1000;          // must stay equal to DUP_MS in backend/Logic.gs
   var CATCH_UP_MS = 2 * 60 * 1000;     // how long a waiting entry may sit before we mention it
+  var DRIFT_MS = 2 * 60 * 1000;        // tablet clock vs serverTime: more than this is worth a warning
   var TZ = 'Pacific/Auckland';
   var LABEL = { in: 'In', break_start: 'Break start', break_end: 'Break end', out: 'Out' };
   var DOW_NAME = [null, 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
@@ -41,7 +42,13 @@ var SMState = (function () {
 
   // ------------------------------------------------------------------ small helpers
   function isDate(x) { return Object.prototype.toString.call(x) === '[object Date]' && !isNaN(x); }
-  function toDate(v) { return isDate(v) ? v : new Date(v); }
+
+  /** Nothing is not a time: new Date(null) would quietly be 1 January 1970. */
+  function toDate(v) {
+    if (isDate(v)) return v;
+    if (v === null || v === undefined || v === '') return new Date(NaN);
+    return new Date(v);
+  }
 
   /** Sorted by time; ties (only possible after a manager edit) fall back to action order. */
   function cmp(a, b) {
@@ -206,6 +213,71 @@ var SMState = (function () {
     return (toDate(now).getTime() - since.getTime()) > CATCH_UP_MS;
   }
 
+  // ------------------------------------------------------------------ manager checks
+  /**
+   * The web app link from ShiftMate › Show tablet connection details. Checked before the
+   * tablet tries it, so a pasted Sheet link or a /dev link is caught with a plain message
+   * instead of a confusing network error.
+   */
+  function looksLikeWebAppUrl(url) {
+    return /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(String(url || '').trim());
+  }
+
+  function looksLikePairingKey(key) { return /^\d{8}$/.test(String(key || '').trim()); }
+
+  /**
+   * How far the tablet clock is from the server's, in ms (positive = the tablet is ahead).
+   * `serverTime` was true somewhere between the request going out and the answer arriving,
+   * so it is compared with the middle of that window — otherwise a slow reply would look
+   * like drift.
+   */
+  function clockDrift(serverTime, startedAt, finishedAt) {
+    var server = toDate(serverTime);
+    var middle = (Number(startedAt) + Number(finishedAt)) / 2;
+    if (!isDate(server) || !isFinite(middle)) return null;
+    return Math.round(middle - server.getTime());
+  }
+
+  function driftIsBad(drift) {
+    return typeof drift === 'number' && isFinite(drift) && Math.abs(drift) > DRIFT_MS;
+  }
+
+  /**
+   * Employees whose shift on an earlier day was never clocked out, from the taps the
+   * tablet holds right now (its cached day plus anything still waiting to be sent).
+   * Shown to the manager only — the staff screens hide earlier days so nobody is stuck.
+   */
+  function openShiftsBefore(events, now) {
+    var today = day(toDate(now));
+    var byEmp = {}, out = [];
+    events.forEach(function (ev) { (byEmp[ev.emp_id] = byEmp[ev.emp_id] || []).push(ev); });
+    Object.keys(byEmp).forEach(function (empId) {
+      shiftsOf(byEmp[empId]).forEach(function (s) {
+        if (s.date < today && !s.out) out.push({ emp_id: empId, date: s.date });
+      });
+    });
+    return out.sort(function (a, b) {
+      return a.date < b.date ? -1 : a.date > b.date ? 1 : (a.emp_id < b.emp_id ? -1 : 1);
+    });
+  }
+
+  /** "Wednesday 23 December" from a 'YYYY-MM-DD' shop day, with no time-zone guessing. */
+  function fmtDayKey(key) {
+    var bits = String(key).split('-');
+    var at = new Date(Date.UTC(Number(bits[0]), Number(bits[1]) - 1, Number(bits[2]), 12));
+    if (isNaN(at)) return String(key);
+    return DOW_NAME[((at.getUTCDay() + 6) % 7) + 1] + ' ' + Number(bits[2]) + ' ' + MONTHS[Number(bits[1]) - 1];
+  }
+
+  /** "4 min ago", "2 h 10 m ago". */
+  function fmtAgo(since, now) {
+    var at = toDate(since);
+    if (!isDate(at)) return '';
+    var mins = Math.floor((toDate(now).getTime() - at.getTime()) / 60000);
+    if (mins < 1) return 'just now';
+    return fmtDuration(mins) + ' ago';
+  }
+
   /** Counts behind "3 working now · 1 on break". */
   function summary(employees, events) {
     var working = 0, onBreak = 0;
@@ -333,7 +405,7 @@ var SMState = (function () {
   }
 
   return {
-    ACTIONS: ACTIONS, DUP_MS: DUP_MS, CATCH_UP_MS: CATCH_UP_MS, LABEL: LABEL,
+    ACTIONS: ACTIONS, DUP_MS: DUP_MS, CATCH_UP_MS: CATCH_UP_MS, DRIFT_MS: DRIFT_MS, LABEL: LABEL,
     setLocalParts: setLocalParts, day: day,
     merge: merge, todayOnly: todayOnly, forEmployee: forEmployee,
     shiftsOf: shiftsOf, openShiftOf: openShiftOf, shiftStart: shiftStart,
@@ -341,7 +413,9 @@ var SMState = (function () {
     workedMinutes: workedMinutes, waitingIsStale: waitingIsStale, summary: summary, summaryLine: summaryLine, todayList: todayList,
     todaySteps: todaySteps, mainButton: mainButton, confirmText: confirmText,
     makeEvent: makeEvent, noBreakPair: noBreakPair,
-    fmtTime: fmtTime, fmtDuration: fmtDuration, fmtDate: fmtDate,
+    looksLikeWebAppUrl: looksLikeWebAppUrl, looksLikePairingKey: looksLikePairingKey,
+    clockDrift: clockDrift, driftIsBad: driftIsBad, openShiftsBefore: openShiftsBefore,
+    fmtTime: fmtTime, fmtDuration: fmtDuration, fmtDate: fmtDate, fmtDayKey: fmtDayKey, fmtAgo: fmtAgo,
     initials: initials, firstName: firstName,
   };
 })();

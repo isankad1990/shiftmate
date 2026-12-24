@@ -247,6 +247,87 @@ test('the 2-second confirmation wording', () => {
   assert.strictEqual(S.confirmText('out', nz(9, '17:02')), 'Clocked out 5:02 pm');
 });
 
+// ------------------------------------------------------------------ manager checks
+test('only the Apps Script web app link is accepted', () => {
+  assert.ok(S.looksLikeWebAppUrl('https://script.google.com/macros/s/AKfycbx_9-Zq/exec'));
+  assert.ok(S.looksLikeWebAppUrl('  https://script.google.com/macros/s/AKfycbx/exec  '), 'trims');
+  assert.ok(!S.looksLikeWebAppUrl('https://script.google.com/macros/s/AKfycbx/dev'), '/dev is not /exec');
+  assert.ok(!S.looksLikeWebAppUrl('http://script.google.com/macros/s/AKfycbx/exec'), 'must be https');
+  assert.ok(!S.looksLikeWebAppUrl('https://docs.google.com/spreadsheets/d/abc/edit'), 'the Sheet link');
+  assert.ok(!S.looksLikeWebAppUrl('https://script.google.com/macros/s//exec'), 'no id');
+  assert.ok(!S.looksLikeWebAppUrl(''));
+  assert.ok(!S.looksLikeWebAppUrl(null));
+});
+
+test('the pairing key is exactly 8 digits', () => {
+  assert.ok(S.looksLikePairingKey('12345678'));
+  assert.ok(S.looksLikePairingKey(' 12345678 '));
+  assert.ok(!S.looksLikePairingKey('1234567'));
+  assert.ok(!S.looksLikePairingKey('123456789'));
+  assert.ok(!S.looksLikePairingKey('1234567a'));
+  assert.ok(!S.looksLikePairingKey(''));
+});
+
+test('clock drift is measured from the middle of the request, so a slow reply is not drift', () => {
+  const serverTime = '2026-12-09T12:00:00.000Z';
+  const at = Date.parse(serverTime);
+  // a 4-second round trip on a correct clock: the middle matches the server exactly
+  assert.strictEqual(S.clockDrift(serverTime, at - 2000, at + 2000), 0);
+  // tablet five minutes ahead
+  assert.strictEqual(S.clockDrift(serverTime, at + 300000, at + 300000), 300000);
+  assert.strictEqual(S.clockDrift(serverTime, at - 300000, at - 300000), -300000);
+});
+
+test('drift is only worth a warning past two minutes', () => {
+  assert.strictEqual(S.driftIsBad(0), false);
+  assert.strictEqual(S.driftIsBad(119000), false);
+  assert.strictEqual(S.driftIsBad(120000), false);
+  assert.strictEqual(S.driftIsBad(121000), true);
+  assert.strictEqual(S.driftIsBad(-121000), true, 'behind counts too');
+  assert.strictEqual(S.driftIsBad(null), false);
+  assert.strictEqual(S.driftIsBad(undefined), false);
+  assert.strictEqual(S.clockDrift('not a time', 1, 2), null);
+});
+
+test('an earlier day that was never clocked out is listed; today and finished days are not', () => {
+  const evs = [
+    ev('in', '09:00', { emp: 'E001', day: 7 }),                                    // never out
+    ev('in', '09:00', { emp: 'E002', day: 7 }), ev('out', '17:00', { emp: 'E002', day: 7 }),
+    ev('in', '08:31', { emp: 'E003', day: 9 }),                                    // today, still working
+  ];
+  assert.deepStrictEqual(S.openShiftsBefore(evs, nz(9, '12:00')),
+    [{ emp_id: 'E001', date: '2026-12-07' }]);
+});
+
+test('a shift left open with a break running also counts, and the list is oldest first', () => {
+  const evs = [
+    ev('in', '09:00', { emp: 'E002', day: 8 }), ev('break_start', '12:00', { emp: 'E002', day: 8 }),
+    ev('in', '09:00', { emp: 'E001', day: 7 }),
+  ];
+  assert.deepStrictEqual(S.openShiftsBefore(evs, nz(9, '12:00')),
+    [{ emp_id: 'E001', date: '2026-12-07' }, { emp_id: 'E002', date: '2026-12-08' }]);
+});
+
+test('a no-break shift from an earlier day with no Out is still an open shift', () => {
+  const evs = [ev('in', '09:00', { emp: 'E001', day: 8 }), ev('no_break', '13:00', { emp: 'E001', day: 8 })];
+  assert.deepStrictEqual(S.openShiftsBefore(evs, nz(9, '12:00')),
+    [{ emp_id: 'E001', date: '2026-12-08' }]);
+});
+
+test('a shop day reads as a date with no time-zone guessing', () => {
+  assert.strictEqual(S.fmtDayKey('2026-12-23'), 'Wednesday 23 December');
+  assert.strictEqual(S.fmtDayKey('2026-01-01'), 'Thursday 1 January');
+});
+
+test('how long ago, in words', () => {
+  const now = nz(9, '12:00');
+  const ago = (min) => S.fmtAgo(new Date(now.getTime() - min * 60000), now);
+  assert.strictEqual(ago(0), 'just now');
+  assert.strictEqual(ago(4), '4 m ago');
+  assert.strictEqual(ago(130), '2 h 10 m ago');
+  assert.strictEqual(S.fmtAgo(null, now), '');
+});
+
 // ------------------------------------------------------------------ formatting (mock-up wording)
 test('times, durations, dates and initials match the mock-ups', () => {
   assert.strictEqual(S.fmtTime(nz(9, '07:58')), '7:58 am');

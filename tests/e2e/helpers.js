@@ -1,5 +1,6 @@
 // Shared helpers for the tablet end-to-end tests.
 'use strict';
+const http = require('http');
 const path = require('path');
 
 const SHOTS = path.join(__dirname, 'screenshots');
@@ -73,6 +74,46 @@ async function connect(page, server, device = 'Shop tablet') {
   await page.waitForSelector('#screen-home:not([hidden])');
 }
 
+/**
+ * Setup must be given a real https://script.google.com/macros/s/.../exec link — that is
+ * what the app checks for — but no such server exists in a test. This forwards requests
+ * for that link to the fake Apps Script and hands back ITS 302, so the browser still does
+ * the cross-origin redirect and still needs the CORS header on the second hop. Playwright
+ * cannot rewrite https to http in route.continue(), hence the hop through Node.
+ */
+function proxyToFake(page, server, publicUrl) {
+  const target = new URL(server.url);
+  return page.route(`${publicUrl}**`, async (route) => {
+    const request = route.request();
+    const body = request.postData();
+    try {
+      const reply = await new Promise((resolve, reject) => {
+        const outgoing = http.request({
+          host: target.hostname,
+          port: target.port,
+          path: target.pathname + new URL(request.url()).search,
+          method: request.method(),
+        }, (res) => {
+          let text = '';
+          res.on('data', (chunk) => { text += chunk; });
+          res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text }));
+        });
+        outgoing.on('error', reject);
+        if (body) outgoing.write(body);
+        outgoing.end();
+      });
+      await route.fulfill({
+        status: reply.status,
+        headers: Object.assign({ 'access-control-allow-origin': '*' },
+          reply.headers.location ? { location: reply.headers.location } : {}),
+        body: reply.text,
+      });
+    } catch (err) {
+      await route.abort('connectionrefused');
+    }
+  });
+}
+
 /** Tap a staff tile and enter a PIN on the keypad. */
 async function signIn(page, empId, pin) {
   await page.click(`.staff-tile[data-emp="${empId}"]`);
@@ -88,6 +129,34 @@ function pendingCount(page) {
       const all = req.result.transaction('outbox', 'readonly').objectStore('outbox').getAll();
       all.onsuccess = () => resolve(all.result.length);
       all.onerror = () => reject(all.error);
+    };
+    req.onerror = () => reject(req.error);
+  }));
+}
+
+/** Put taps straight into the outbox — what a day of failed syncs would leave behind. */
+function seedOutbox(page, events) {
+  return page.evaluate((rows) => new Promise((resolve, reject) => {
+    const req = indexedDB.open('shiftmate', 1);
+    req.onsuccess = () => {
+      const tx = req.result.transaction('outbox', 'readwrite');
+      rows.forEach((row) => tx.objectStore('outbox').put(row));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    };
+    req.onerror = () => reject(req.error);
+  }), events);
+}
+
+/** The connection the app has saved, or null. */
+function savedConn(page) {
+  return page.evaluate(() => new Promise((resolve, reject) => {
+    const req = indexedDB.open('shiftmate', 1);
+    req.onsuccess = () => {
+      const row = req.result.transaction('settings', 'readonly').objectStore('settings').get('conn');
+      row.onsuccess = () => resolve(row.result
+        ? { url: row.result.url, key: row.result.key, device: row.result.device } : null);
+      row.onerror = () => reject(row.error);
     };
     req.onerror = () => reject(req.error);
   }));
@@ -121,5 +190,5 @@ const duplicateIds = (server) => {
   return dupes;
 };
 
-module.exports = { SHOTS, STAFF, nzToday, seededToday, serverEvent, connect, signIn,
-                   pendingCount, bootstrapAt, shot, logFor, duplicateIds };
+module.exports = { SHOTS, STAFF, nzToday, seededToday, serverEvent, connect, proxyToFake, signIn,
+                   pendingCount, seedOutbox, savedConn, bootstrapAt, shot, logFor, duplicateIds };

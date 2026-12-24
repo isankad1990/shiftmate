@@ -38,10 +38,14 @@ amber (on break / no break) `#B45309` bg `#FEF3C7`, red (offline / problems) `#B
 - Buttons: **Go back** / **Yes, clock out** (records `no_break` then `out`).
 
 ## 5. Manager (new — not in the mock-ups; keep it plain)
-- Opened by the **Manager** button → PIN pad → only employees with `manager: true` (or, before first setup,
-  a setup code shown below).
+- Opened by the **Manager** button → the managers (`manager: true`) to choose from, then that manager's own
+  4-digit PIN. A **Use pairing key** link takes the owner's 8 digits instead, at any time — that is the way in
+  when nobody is marked as a manager. Both go through the same 3-strikes / 1-minute lockout as staff.
 - **First-time setup** (no connection saved yet): the app opens straight to this screen. Fields: Web app link,
   Pairing key, Device name → **Save and test** (calls health check + bootstrap). Show ✅/❌ with the error text.
 - Afterwards: connection status, last sync, waiting count, oldest waiting, storage protected yes/no, app version,
-  **Sync now**, **Refresh staff list**, **Change connection**, and a link "Edit staff and times in the Google Sheet".
+  **Sync now**, **Refresh staff list**, **Change connection**, **Allow notifications**, a clock-drift warning and a
+  notice for anyone who never clocked out on an earlier day. Closes itself after 60 s idle.
+- **No link to the Google Sheet** — tapping one would open Chrome and break out of Android app pinning. Plain text
+  instead: "Staff, PINs and times are edited in the ShiftMate Google Sheet." (see `docs/DECISIONS.md`).
 - Request notification permission here (helps Chrome grant persistent storage); no notifications are sent.

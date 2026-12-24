@@ -180,15 +180,18 @@ var SMDb = (function () {
   // ------------------------------------------------------------------ sync state
   function getSync() {
     return getRow(SETTINGS, 'sync').then(function (r) {
-      return r || { lastSyncAt: null, lastBootstrapAt: null, lastError: null, serverTime: null };
+      return r || { lastSyncAt: null, lastBootstrapAt: null, lastError: null,
+                    serverTime: null, driftMs: null };
     });
   }
 
+  /** Merge into the stored row — every field already there is carried over. */
   function setSync(patch) {
     return getSync().then(function (cur) {
-      var row = { k: 'sync', lastSyncAt: cur.lastSyncAt, lastBootstrapAt: cur.lastBootstrapAt,
-                  lastError: cur.lastError, serverTime: cur.serverTime };
+      var row = {};
+      Object.keys(cur).forEach(function (k) { row[k] = cur[k]; });
       Object.keys(patch || {}).forEach(function (k) { row[k] = patch[k]; });
+      row.k = 'sync';
       return putRow(SETTINGS, row);
     });
   }
