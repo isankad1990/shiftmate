@@ -115,9 +115,12 @@ var SMSync = (function () {
   function refreshBootstrap() {
     return SMDb.getConn().then(function (conn) {
       if (!conn) return { skipped: 'not set up' };
+      // note when the request goes out: the answer describes today as it was at that
+      // moment, so setBootstrap() keeps anything confirmed after it (see db.js)
+      var startedAt = Date.now();
       return fetchBootstrap(conn).then(function (data) {
         if (!data || !data.ok) throw new Error((data && data.error) || 'server said no');
-        return SMDb.setBootstrap(data)
+        return SMDb.setBootstrap(data, startedAt)
           .then(function () {
             return SMDb.setSync({ lastBootstrapAt: new Date().toISOString(),
                                   serverTime: data.serverTime || null, lastError: null });

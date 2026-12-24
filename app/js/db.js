@@ -135,17 +135,39 @@ var SMDb = (function () {
       events.forEach(function (ev) {
         if (have[ev.event_id]) return;
         have[ev.event_id] = true;
-        today.push({ event_id: ev.event_id, emp_id: ev.emp_id, action: ev.action, time: ev.tablet_time });
+        today.push({ event_id: ev.event_id, emp_id: ev.emp_id, action: ev.action,
+                     time: ev.tablet_time, confirmedAt: Date.now() });
       });
       boot.today = today;
       return putRow(CACHE, boot);
     });
   }
 
-  function setBootstrap(b) {
-    return putRow(CACHE, { k: 'bootstrap', shopName: b.shopName || '', employees: b.employees || [],
-                           today: b.today || [], serverTime: b.serverTime || null,
-                           fetchedAt: new Date().toISOString() });
+  /**
+   * Store a fresh bootstrap. `startedAt` is when its request was sent (Date.now()).
+   *
+   * The server builds its list of today's taps when the request arrives, so a tap that
+   * synced while the request was in flight is missing from the answer. Overwriting blindly
+   * would erase that tap from the screens — it has already left the outbox, so nothing
+   * else holds it. Any locally confirmed tap newer than `startedAt` is therefore carried
+   * over. A tap confirmed BEFORE the request went out is not carried over: the server had
+   * it by then, so if it is missing now a manager deleted it and the server is right.
+   */
+  function setBootstrap(b, startedAt) {
+    return getRow(CACHE, 'bootstrap').then(function (prev) {
+      var today = (b.today || []).slice();
+      var have = {};
+      today.forEach(function (ev) { have[ev.event_id] = true; });
+      var since = Number(startedAt) || 0;
+      ((prev && prev.today) || []).forEach(function (ev) {
+        if (!ev.confirmedAt || ev.confirmedAt < since || have[ev.event_id]) return;
+        have[ev.event_id] = true;
+        today.push(ev);
+      });
+      return putRow(CACHE, { k: 'bootstrap', shopName: b.shopName || '', employees: b.employees || [],
+                             today: today, serverTime: b.serverTime || null,
+                             fetchedAt: new Date().toISOString() });
+    });
   }
 
   // ------------------------------------------------------------------ PIN lockout

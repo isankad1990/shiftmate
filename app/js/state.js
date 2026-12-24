@@ -12,6 +12,7 @@
 var SMState = (function () {
   var ACTIONS = ['in', 'break_start', 'break_end', 'no_break', 'out'];
   var DUP_MS = 2 * 60 * 1000;          // must stay equal to DUP_MS in backend/Logic.gs
+  var CATCH_UP_MS = 2 * 60 * 1000;     // how long a waiting entry may sit before we mention it
   var TZ = 'Pacific/Auckland';
   var LABEL = { in: 'In', break_start: 'Break start', break_end: 'Break end', out: 'Out' };
   var DOW_NAME = [null, 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
@@ -192,6 +193,19 @@ var SMState = (function () {
     return Math.floor(total / 60000);
   }
 
+  /**
+   * While the tablet is online, a waiting entry is normal for a moment — a tap is saved
+   * locally first and the sync follows. Only once the oldest has been stuck for more than
+   * CATCH_UP_MS is it worth telling anyone, otherwise the banner flickers on every tap.
+   * Offline is different: there the banner shows straight away.
+   */
+  function waitingIsStale(oldest, now) {
+    if (!oldest) return false;
+    var since = toDate(oldest);
+    if (!isDate(since)) return false;
+    return (toDate(now).getTime() - since.getTime()) > CATCH_UP_MS;
+  }
+
   /** Counts behind "3 working now · 1 on break". */
   function summary(employees, events) {
     var working = 0, onBreak = 0;
@@ -319,12 +333,12 @@ var SMState = (function () {
   }
 
   return {
-    ACTIONS: ACTIONS, DUP_MS: DUP_MS, LABEL: LABEL,
+    ACTIONS: ACTIONS, DUP_MS: DUP_MS, CATCH_UP_MS: CATCH_UP_MS, LABEL: LABEL,
     setLocalParts: setLocalParts, day: day,
     merge: merge, todayOnly: todayOnly, forEmployee: forEmployee,
     shiftsOf: shiftsOf, openShiftOf: openShiftOf, shiftStart: shiftStart,
     nextAction: nextAction, statusOf: statusOf, statusLine: statusLine,
-    workedMinutes: workedMinutes, summary: summary, summaryLine: summaryLine, todayList: todayList,
+    workedMinutes: workedMinutes, waitingIsStale: waitingIsStale, summary: summary, summaryLine: summaryLine, todayList: todayList,
     todaySteps: todaySteps, mainButton: mainButton, confirmText: confirmText,
     makeEvent: makeEvent, noBreakPair: noBreakPair,
     fmtTime: fmtTime, fmtDuration: fmtDuration, fmtDate: fmtDate,

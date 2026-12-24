@@ -1,6 +1,7 @@
 # ShiftMate — staff time clock for a small NZ shop (Stage 1)
 
 Read this file first, then `docs/PLAN.md`, `docs/API.md` and `docs/UI-SPEC.md`.
+**Read `docs/DECISIONS.md` before changing behaviour** — it records why each choice was made, including several settled by a test that disproved an assumption.
 
 ## What we are building
 A **very simple tablet time clock** for one shop (≤10 staff, NZ, shop closes before 7 pm).

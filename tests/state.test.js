@@ -149,6 +149,31 @@ test('makeEvent has exactly the fields docs/API.md posts', () => {
                               tablet_time: '2026-12-08T19:31:00.000Z' });
 });
 
+// ------------------------------------------------------------------ the "catching up" banner
+test('a freshly waiting entry is not worth a banner; one stuck past two minutes is', () => {
+  const now = nz(9, '12:00');
+  const at = (sec) => new Date(now.getTime() - sec * 1000).toISOString();
+  assert.strictEqual(S.waitingIsStale(at(1), now), false, 'just tapped');
+  assert.strictEqual(S.waitingIsStale(at(119), now), false);
+  assert.strictEqual(S.waitingIsStale(at(120), now), false, 'exactly two minutes is not yet past it');
+  assert.strictEqual(S.waitingIsStale(at(121), now), true);
+  assert.strictEqual(S.waitingIsStale(at(3600), now), true, 'an hour behind');
+});
+
+test('nothing waiting, or an unreadable timestamp, never shows the banner', () => {
+  const now = nz(9, '12:00');
+  assert.strictEqual(S.waitingIsStale(null, now), false);
+  assert.strictEqual(S.waitingIsStale(undefined, now), false);
+  assert.strictEqual(S.waitingIsStale('', now), false);
+  assert.strictEqual(S.waitingIsStale('not a time', now), false);
+});
+
+test('the threshold reads a Date as happily as an ISO string', () => {
+  const now = nz(9, '12:00');
+  assert.strictEqual(S.waitingIsStale(new Date(now.getTime() - 121000), now), true);
+  assert.strictEqual(S.waitingIsStale(new Date(now.getTime() - 60000), now), false);
+});
+
 // ------------------------------------------------------------------ Home summary and lists
 test('summary counts who is working and who is on a break', () => {
   const staff = [{ id: 'E001' }, { id: 'E002' }, { id: 'E003' }, { id: 'E004' }];

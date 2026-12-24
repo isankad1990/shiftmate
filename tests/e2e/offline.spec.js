@@ -58,6 +58,56 @@ test('taps made with no Wi-Fi are saved, counted on the banner, and sync when it
     expect(h.duplicateIds(server)).toEqual([]);
   });
 
+test('while online the banner waits two minutes before mentioning an entry that has not synced',
+  async ({ page }) => {
+    await page.clock.install({ time: new Date('2026-12-09T08:31:00+13:00') });
+    await h.connect(page, server);
+
+    // online, but the POST cannot get through: the tap stays in the outbox
+    await page.route('**/exec', (route) =>
+      (route.request().method() === 'POST' ? route.abort() : route.continue()));
+
+    await h.signIn(page, 'E003', '5678');
+    await page.click('#day-main-btn');
+    await page.clock.runFor(2_100);                          // the 2 s confirmation
+    await page.waitForSelector('#screen-home:not([hidden])');
+
+    // the footer counts it straight away; the banner does not blink on
+    await expect(page.locator('#foot-sync')).toContainText('1 waiting');
+    await expect(page.locator('#home-banner')).toBeHidden();
+
+    await page.clock.fastForward(100_000);
+    await expect(page.locator('#home-banner')).toBeHidden();
+
+    // past two minutes it is worth saying
+    await page.clock.fastForward(30_000);
+    await expect(page.locator('#home-banner')).toBeVisible();
+    await expect(page.locator('#home-banner-text')).toContainText('Catching up.');
+    await expect(page.locator('#home-banner-text')).toContainText('1 entry is saved here');
+
+    // once it gets through, the banner goes again
+    await page.unroute('**/exec');
+    await page.clock.fastForward(31_000);
+    await expect(page.locator('#home-banner')).toBeHidden();
+    await expect(page.locator('#foot-sync')).toContainText('0 waiting');
+  });
+
+test('offline, the banner appears for a tap straight away', async ({ page, context }) => {
+  await page.clock.install({ time: new Date('2026-12-09T08:31:00+13:00') });
+  await h.connect(page, server);
+  await context.setOffline(true);
+
+  await h.signIn(page, 'E003', '5678');
+  await page.click('#day-main-btn');
+  await page.clock.runFor(2_100);
+  await page.waitForSelector('#screen-home:not([hidden])');
+
+  // no two-minute wait when there is no Wi-Fi: say so at once
+  await expect(page.locator('#home-banner')).toBeVisible();
+  await expect(page.locator('#home-banner-text')).toContainText('Wi-Fi is down.');
+  await expect(page.locator('#home-banner-text')).toContainText('1 entry will sync');
+});
+
 test('a reply lost on the way back does not create a duplicate row', async ({ page }) => {
   await h.connect(page, server);
   await h.signIn(page, 'E003', '5678');

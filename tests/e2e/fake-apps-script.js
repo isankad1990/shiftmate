@@ -41,6 +41,8 @@ function start(options) {
     bootstraps: 0,
     loseNextReply: false,
     failNext: false,
+    holdBootstrap: false,
+    held: [],
     today: [],
     employees: opts.employees.slice(),
     shopName: opts.shopName,
@@ -78,15 +80,24 @@ function start(options) {
       if (url.searchParams.get('key') !== opts.key) return redirect({ ok: false, error: 'bad key' });
       if (url.searchParams.get('op') === 'bootstrap') {
         state.bootstraps++;
-        return redirect({
+        // the real doGet reads the Time log as it stands when the request arrives, so the
+        // answer is built now even if it is held back
+        const payload = {
           ok: true,
           serverTime: new Date().toISOString(),
           shopName: state.shopName,
           employees: state.employees.map((e) => ({
             id: e.id, name: e.name, manager: !!e.manager, pinHash: pinHashFor(opts.key, e.id, e.pin),
           })),
-          today: state.today,
-        });
+          today: state.today.concat(state.sheet.map((r) => ({
+            event_id: r.event_id, emp_id: r.emp_id, action: r.action, time: r.tablet_time,
+          }))),
+        };
+        if (state.holdBootstrap) {
+          state.held.push(() => redirect(payload));   // answer later, with this older view
+          return undefined;
+        }
+        return redirect(payload);
       }
       return redirect({ ok: true, serverTime: new Date().toISOString() });
     }
@@ -144,6 +155,8 @@ function start(options) {
           url: `http://127.0.0.1:${opts.execPort}/exec`,
           key: opts.key,
           state,
+          /** Let every held bootstrap answer now, with the view it had when it arrived. */
+          releaseBootstraps: () => { const held = state.held.splice(0); held.forEach((send) => send()); return held.length; },
           stop: () => Promise.all([
             new Promise((done) => exec.close(done)),
             new Promise((done) => echo.close(done)),

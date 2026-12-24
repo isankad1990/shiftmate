@@ -97,6 +97,9 @@ var SMUi = (function () {
     text('home-clock', SMState.fmtTime(now));
     text('home-date', SMState.fmtDate(now));
     text('day-clock', SMState.fmtTime(now));
+    // the "catching up" banner depends on how long the oldest entry has waited,
+    // so the passing of time alone can bring it on
+    if (view.screen === 'home') renderConnection();
   }
 
   // ------------------------------------------------------------------ Home
@@ -140,7 +143,13 @@ var SMUi = (function () {
     renderConnection(now);
   }
 
-  /** The offline banner and the footer line (docs/UI-SPEC.md §1). */
+  /**
+   * The offline banner and the footer line (docs/UI-SPEC.md §1).
+   *
+   * Offline: say so at once. Online: a waiting entry is normal for a second after every
+   * tap, so the banner only appears once the oldest has been stuck past CATCH_UP_MS —
+   * otherwise it would blink on and off all day. The footer always shows the count.
+   */
   function renderConnection() {
     var offline = !navigator.onLine;
     var waiting = data.pending;
@@ -151,7 +160,7 @@ var SMUi = (function () {
       $('home-banner-text').innerHTML = '<strong>Wi-Fi is down.</strong> Keep using the tablet as normal — ' +
         'times are saved here and ' + waiting + ' ' + (waiting === 1 ? 'entry' : 'entries') +
         ' will sync when Wi-Fi is back.';
-    } else if (waiting > 0) {
+    } else if (waiting > 0 && SMState.waitingIsStale(data.oldest, new Date())) {
       banner.hidden = false;
       $('home-banner-text').innerHTML = '<strong>Catching up.</strong> ' + waiting + ' ' +
         (waiting === 1 ? 'entry is' : 'entries are') + ' saved here and will sync in a moment.';

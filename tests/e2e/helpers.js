@@ -93,6 +93,19 @@ function pendingCount(page) {
   }));
 }
 
+/** When the cached bootstrap was last written — changes each time one is applied. */
+function bootstrapAt(page) {
+  return page.evaluate(() => new Promise((resolve, reject) => {
+    const req = indexedDB.open('shiftmate', 1);
+    req.onsuccess = () => {
+      const row = req.result.transaction('cache', 'readonly').objectStore('cache').get('bootstrap');
+      row.onsuccess = () => resolve(row.result ? row.result.fetchedAt : null);
+      row.onerror = () => reject(row.error);
+    };
+    req.onerror = () => reject(req.error);
+  }));
+}
+
 const shot = (page, name) => page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
 
 /** Rows the fake Time log holds for one employee, oldest first. */
@@ -109,4 +122,4 @@ const duplicateIds = (server) => {
 };
 
 module.exports = { SHOTS, STAFF, nzToday, seededToday, serverEvent, connect, signIn,
-                   pendingCount, shot, logFor, duplicateIds };
+                   pendingCount, bootstrapAt, shot, logFor, duplicateIds };
