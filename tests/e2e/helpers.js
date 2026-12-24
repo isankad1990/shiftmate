@@ -1,0 +1,112 @@
+// Shared helpers for the tablet end-to-end tests.
+'use strict';
+const path = require('path');
+
+const SHOTS = path.join(__dirname, 'screenshots');
+
+// The six staff of the mock-ups, with the PINs the fake server hashes.
+const STAFF = [
+  { id: 'E001', name: 'Aroha Ngata', pin: '0420', manager: true },
+  { id: 'E002', name: 'Ben Carter', pin: '1234' },
+  { id: 'E003', name: 'Priya Shah', pin: '5678' },
+  { id: 'E004', name: 'Sam Wilson', pin: '2468' },
+  { id: 'E005', name: 'Mele Tupou', pin: '1357' },
+  { id: 'E006', name: 'Tom Reid', pin: '9999' },
+];
+
+const nzDate = (at = new Date()) =>
+  new Intl.DateTimeFormat('en-CA', { timeZone: 'Pacific/Auckland', year: 'numeric', month: '2-digit',
+    day: '2-digit' }).format(at);
+
+const nzHourMinute = (at) =>
+  new Intl.DateTimeFormat('en-GB', { timeZone: 'Pacific/Auckland', hour: '2-digit', minute: '2-digit',
+    hourCycle: 'h23' }).format(at);
+
+/**
+ * A timestamp at `hhmm` shop time on today's shop date. NZ is +13:00 in summer and +12:00
+ * in winter, so try both and keep the one that really reads back as that wall-clock time.
+ */
+function nzToday(hhmm) {
+  const day = nzDate();
+  for (const offset of ['+13:00', '+12:00']) {
+    const at = new Date(`${day}T${hhmm}:00${offset}`);
+    if (nzDate(at) === day && nzHourMinute(at) === hhmm) return at.toISOString();
+  }
+  throw new Error(`cannot build ${hhmm} shop time on ${day}`);
+}
+
+let eventSeq = 0;
+const serverEvent = (empId, action, hhmm) =>
+  ({ event_id: `seed-${++eventSeq}`, emp_id: empId, action, time: nzToday(hhmm) });
+
+/** The Home grid of the mock-up: someone working, someone on a break, someone finished. */
+function seededToday() {
+  return [
+    serverEvent('E001', 'in', '07:58'),
+    serverEvent('E002', 'in', '11:02'),
+    serverEvent('E004', 'in', '08:05'),
+    serverEvent('E004', 'break_start', '12:40'),
+    serverEvent('E006', 'in', '07:00'),
+    serverEvent('E006', 'out', '11:30'),
+  ];
+}
+
+/**
+ * Put the connection into IndexedDB exactly as the manager screen will in M3, then reload.
+ * The app itself has no test hook: the tests write the same row the app reads.
+ */
+async function connect(page, server, device = 'Shop tablet') {
+  await page.goto('/index.html');
+  await page.waitForSelector('#screen-setup:not([hidden])');
+  await page.evaluate(({ url, key, device }) => new Promise((resolve, reject) => {
+    const req = indexedDB.open('shiftmate', 1);
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction('settings', 'readwrite');
+      tx.objectStore('settings').put({ k: 'conn', url, key, device });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    };
+    req.onerror = () => reject(req.error);
+  }), { url: server.url, key: server.key, device });
+  await page.reload();
+  await page.waitForSelector('#screen-home:not([hidden])');
+}
+
+/** Tap a staff tile and enter a PIN on the keypad. */
+async function signIn(page, empId, pin) {
+  await page.click(`.staff-tile[data-emp="${empId}"]`);
+  await page.waitForSelector('#screen-pin:not([hidden])');
+  for (const digit of String(pin)) await page.click(`.key[data-key="${digit}"]`);
+}
+
+/** How many waiting taps IndexedDB still holds. */
+function pendingCount(page) {
+  return page.evaluate(() => new Promise((resolve, reject) => {
+    const req = indexedDB.open('shiftmate', 1);
+    req.onsuccess = () => {
+      const all = req.result.transaction('outbox', 'readonly').objectStore('outbox').getAll();
+      all.onsuccess = () => resolve(all.result.length);
+      all.onerror = () => reject(all.error);
+    };
+    req.onerror = () => reject(req.error);
+  }));
+}
+
+const shot = (page, name) => page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
+
+/** Rows the fake Time log holds for one employee, oldest first. */
+const logFor = (server, empId) =>
+  server.state.sheet.filter((r) => r.emp_id === empId).map((r) => r.action);
+
+const duplicateIds = (server) => {
+  const seen = new Set(), dupes = [];
+  for (const row of server.state.sheet) {
+    if (seen.has(row.event_id)) dupes.push(row.event_id);
+    seen.add(row.event_id);
+  }
+  return dupes;
+};
+
+module.exports = { SHOTS, STAFF, nzToday, seededToday, serverEvent, connect, signIn,
+                   pendingCount, shot, logFor, duplicateIds };

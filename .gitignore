@@ -5,3 +5,5 @@ backend/test/model_sample.json
 backend/test/report_from_model.xlsx
 backend/test/render/
 .DS_Store
+test-results/
+playwright-report/

@@ -83,7 +83,13 @@ var SMSync = (function () {
         return postBatch(conn, events, status).then(function (data) {
           if (!data || !data.ok) throw new Error((data && data.error) || 'server said no');
           var accepted = data.accepted || [];
-          return SMDb.deleteEvents(accepted)
+          var isAccepted = {};
+          accepted.forEach(function (id) { isAccepted[id] = true; });
+          var confirmed = events.filter(function (ev) { return isAccepted[ev.event_id]; });
+          // file them under "today" first: they must not disappear from the screens
+          // between leaving the outbox and the next bootstrap
+          return SMDb.addToToday(confirmed)
+            .then(function () { return SMDb.deleteEvents(accepted); })
             .then(function () { return SMDb.setSync({ lastSyncAt: new Date().toISOString(), lastError: null }); })
             .then(function () { return { ok: true, accepted: accepted.length, inserted: data.inserted || 0 }; });
         });

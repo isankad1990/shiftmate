@@ -175,6 +175,53 @@ test('the Today list of a no-break shift says "No break"', () => {
     [['In', '8:31 am'], ['Break', 'No break'], ['Out', '12:52 pm']]);
 });
 
+// ------------------------------------------------------------------ My day panel
+test('the four Today steps: done so far, next, and not yet', () => {
+  const evs = [ev('in', '08:31'), ev('break_start', '12:40')];
+  assert.deepStrictEqual(S.todaySteps(evs).map((s) => [s.n, s.label, s.time, s.state]), [
+    ['1', 'In', '8:31 am', 'done'],
+    ['2', 'Break start', '12:40 pm', 'done'],
+    ['3', 'Break end', 'Next', 'next'],
+    ['4', 'Out', '—', 'later'],
+  ]);
+});
+
+test('Today steps before anything is tapped', () => {
+  assert.deepStrictEqual(S.todaySteps([]).map((s) => [s.time, s.state]),
+    [['Next', 'next'], ['—', 'later'], ['—', 'later'], ['—', 'later']]);
+});
+
+test('Today steps of a no-break shift say "No break" for both break rows', () => {
+  const evs = [ev('in', '08:31'), ev('no_break', '12:51:59.999'), ev('out', '12:52')];
+  assert.deepStrictEqual(S.todaySteps(evs).map((s) => [s.label, s.time, s.state]), [
+    ['In', '8:31 am', 'done'],
+    ['Break start', 'No break', 'no_break'],
+    ['Break end', 'No break', 'no_break'],
+    ['Out', '12:52 pm', 'done'],
+  ]);
+});
+
+test('Today steps restart on a second shift the same day', () => {
+  const evs = [ev('in', '08:00'), ev('out', '10:00'), ev('in', '13:00')];
+  assert.deepStrictEqual(S.todaySteps(evs).map((s) => [s.time, s.state]),
+    [['1:00 pm', 'done'], ['Next', 'next'], ['—', 'later'], ['—', 'later']]);
+});
+
+test('the main button words and hint for each action', () => {
+  assert.deepStrictEqual(S.mainButton('in'), { action: 'in', label: 'In', hint: 'Tap when you start work' });
+  assert.strictEqual(S.mainButton('break_start').label, 'Start break');
+  assert.strictEqual(S.mainButton('break_start').hint, 'Tap when you leave for your meal break');
+  assert.strictEqual(S.mainButton('break_end').label, 'End break');
+  assert.strictEqual(S.mainButton('out').label, 'Out');
+});
+
+test('the 2-second confirmation wording', () => {
+  assert.strictEqual(S.confirmText('break_start', nz(9, '12:40')), 'Break started 12:40 pm');
+  assert.strictEqual(S.confirmText('in', nz(9, '08:31')), 'Clocked in 8:31 am');
+  assert.strictEqual(S.confirmText('break_end', nz(9, '13:10')), 'Break ended 1:10 pm');
+  assert.strictEqual(S.confirmText('out', nz(9, '17:02')), 'Clocked out 5:02 pm');
+});
+
 // ------------------------------------------------------------------ formatting (mock-up wording)
 test('times, durations, dates and initials match the mock-ups', () => {
   assert.strictEqual(S.fmtTime(nz(9, '07:58')), '7:58 am');

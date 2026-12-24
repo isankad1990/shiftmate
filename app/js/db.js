@@ -118,6 +118,30 @@ var SMDb = (function () {
     return getRow(CACHE, 'bootstrap').then(function (r) { return r || null; });
   }
 
+  /**
+   * Remember taps the server has confirmed, so the screens keep showing them once they
+   * leave the outbox. Without this a tap would disappear from Home and My day the moment
+   * it synced, until the next bootstrap ten minutes later.
+   * The next bootstrap replaces this list with the server's own, which is the real truth
+   * (it also reflects anything a manager corrected in the Sheet).
+   */
+  function addToToday(events) {
+    if (!events || !events.length) return Promise.resolve();
+    return getRow(CACHE, 'bootstrap').then(function (boot) {
+      if (!boot) return undefined;                 // no employees cached yet: nothing to show
+      var today = (boot.today || []).slice();
+      var have = {};
+      today.forEach(function (ev) { have[ev.event_id] = true; });
+      events.forEach(function (ev) {
+        if (have[ev.event_id]) return;
+        have[ev.event_id] = true;
+        today.push({ event_id: ev.event_id, emp_id: ev.emp_id, action: ev.action, time: ev.tablet_time });
+      });
+      boot.today = today;
+      return putRow(CACHE, boot);
+    });
+  }
+
   function setBootstrap(b) {
     return putRow(CACHE, { k: 'bootstrap', shopName: b.shopName || '', employees: b.employees || [],
                            today: b.today || [], serverTime: b.serverTime || null,
@@ -165,7 +189,7 @@ var SMDb = (function () {
     addEvent: addEvent, addEvents: addEvents, allEvents: allEvents, deleteEvents: deleteEvents,
     pendingInfo: pendingInfo,
     getConn: getConn, setConn: setConn, clearConn: clearConn,
-    getBootstrap: getBootstrap, setBootstrap: setBootstrap,
+    getBootstrap: getBootstrap, setBootstrap: setBootstrap, addToToday: addToToday,
     getLocks: getLocks, setLocks: setLocks,
     getSync: getSync, setSync: setSync,
     requestPersist: requestPersist, getPersisted: getPersisted,

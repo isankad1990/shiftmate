@@ -209,6 +209,50 @@ var SMState = (function () {
     return line;
   }
 
+  /**
+   * The numbered "Today" panel on My day (docs/design/S1MyDay.dc.html): always the four
+   * steps of the current shift, each 'done' (with its time), 'next' (the button's action),
+   * 'no_break' or 'later'. Falls back to the finished shift once the staff member is out.
+   */
+  function todaySteps(events) {
+    var shifts = shiftsOf(events);
+    var cur = shifts.length ? shifts[shifts.length - 1] : null;
+    var next = nextAction(events).main;
+    var noBreak = !!(cur && cur.noBreak && !cur.break_start && !cur.break_end);
+    return ['in', 'break_start', 'break_end', 'out'].map(function (action, i) {
+      var step = { n: String(i + 1), action: action, label: LABEL[action], state: 'later', time: '—' };
+      if (noBreak && (action === 'break_start' || action === 'break_end')) {
+        step.state = 'no_break';
+        step.time = 'No break';
+      } else if (cur && cur[action]) {
+        step.state = 'done';
+        step.time = fmtTime(cur[action].time);
+      } else if (action === next) {
+        step.state = 'next';
+        step.time = 'Next';
+      }
+      return step;
+    });
+  }
+
+  /** The big button's words, and the one-line hint under them (docs/UI-SPEC.md §3). */
+  function mainButton(action) {
+    var text = { in: 'In', break_start: 'Start break', break_end: 'End break', out: 'Out' };
+    var hint = {
+      in: 'Tap when you start work',
+      break_start: 'Tap when you leave for your meal break',
+      break_end: 'Tap when you are back from your break',
+      out: 'Tap when you finish work for the day',
+    };
+    return { action: action, label: text[action] || '', hint: hint[action] || '' };
+  }
+
+  /** The 2-second confirmation after a tap, e.g. "Break started 12:40 pm". */
+  function confirmText(action, time) {
+    var word = { in: 'Clocked in', break_start: 'Break started', break_end: 'Break ended', out: 'Clocked out' };
+    return (word[action] || 'Saved') + ' ' + fmtTime(time);
+  }
+
   /** The "Today" list on My day: the taps recorded so far, in order. */
   function todayList(events) {
     var rows = [];
@@ -281,6 +325,7 @@ var SMState = (function () {
     shiftsOf: shiftsOf, openShiftOf: openShiftOf, shiftStart: shiftStart,
     nextAction: nextAction, statusOf: statusOf, statusLine: statusLine,
     workedMinutes: workedMinutes, summary: summary, summaryLine: summaryLine, todayList: todayList,
+    todaySteps: todaySteps, mainButton: mainButton, confirmText: confirmText,
     makeEvent: makeEvent, noBreakPair: noBreakPair,
     fmtTime: fmtTime, fmtDuration: fmtDuration, fmtDate: fmtDate,
     initials: initials, firstName: firstName,

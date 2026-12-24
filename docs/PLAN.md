@@ -18,6 +18,9 @@ Work one milestone at a time. At the end of each: run the tests, summarise what 
 
 ## M3 — Manager & setup
 - First-time setup screen, manager PIN, status panel, Sync now / Refresh / Change connection.
+- The pairing key is the owner's master code: a "Use pairing key" link accepts the 8 digits at any time.
+- Warn if the tablet clock differs from `serverTime` by more than 2 minutes.
+- Notice if any employee has a shift from an earlier day with no Out ("fix it in the Google Sheet").
 - **Done when:** a Playwright test does first setup against the fake Apps Script and shows ✅.
 
 ## M4 — Offline + PWA

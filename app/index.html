@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#16181D">
+<title>ShiftMate</title>
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+
+<!-- ============================================================ Home: tap your name -->
+<section id="screen-home" class="screen" hidden>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">
+        <svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>
+      </div>
+      <div>
+        <div class="brand-name">ShiftMate</div>
+        <div class="brand-sub"><span id="home-shop">Time clock</span></div>
+      </div>
+    </div>
+    <div class="clock-block">
+      <div class="clock-time" id="home-clock"></div>
+      <div class="clock-date" id="home-date"></div>
+    </div>
+    <div class="topbar-right">
+      <button type="button" class="ghost-btn" id="btn-manager" aria-label="Manager">
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>
+        Manager
+      </button>
+    </div>
+  </header>
+
+  <div class="banner" id="home-banner" role="status" hidden>
+    <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8.5a15 15 0 0 1 20 0"></path><path d="M5.5 12a10 10 0 0 1 13 0"></path><path d="M9 15.5a5 5 0 0 1 6 0"></path><path d="M3 3l18 18"></path></svg>
+    <span id="home-banner-text"></span>
+  </div>
+
+  <main class="home-main">
+    <div class="home-head">
+      <h1>Tap your name</h1>
+      <div class="home-summary" id="home-summary"></div>
+    </div>
+    <div class="staff-grid" id="staff-grid"></div>
+  </main>
+
+  <footer class="footbar">
+    <div class="foot-item"><span class="dot" id="foot-dot"></span><span id="foot-sync"></span></div>
+    <div class="foot-item"><span class="dot"></span>Weekly report: Sunday 10:00 pm</div>
+  </footer>
+</section>
+
+<!-- ============================================================ PIN -->
+<section id="screen-pin" class="screen pin-screen" hidden>
+  <section class="pin-left">
+    <button type="button" class="ghost-btn" id="pin-back">
+      <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"></path></svg>
+      Not you? Go back
+    </button>
+    <div class="pin-id">
+      <div class="avatar avatar-lg" id="pin-avatar"></div>
+      <h1 id="pin-greeting"></h1>
+      <p class="pin-sub">Enter your 4-digit PIN to record your time.</p>
+      <div class="pin-dots" id="pin-dots" aria-label="0 of 4 digits entered">
+        <span></span><span></span><span></span><span></span>
+      </div>
+      <p class="pin-error" id="pin-error" role="alert"></p>
+    </div>
+    <div class="pin-help">
+      Forgot your PIN? Ask your manager to reset it.<br>3 wrong tries locks sign-in for 1 minute.
+    </div>
+  </section>
+  <section class="pin-right">
+    <div class="keypad" id="keypad"></div>
+    <button type="button" class="primary-btn" id="pin-submit" disabled>
+      Sign in
+      <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"></path><path d="M13 6l6 6-6 6"></path></svg>
+    </button>
+  </section>
+</section>
+
+<!-- ============================================================ My day -->
+<section id="screen-day" class="screen" hidden>
+  <header class="topbar topbar-day">
+    <div class="brand">
+      <div class="avatar" id="day-avatar" style="width:52px;height:52px;font-size:20px"></div>
+      <div>
+        <div class="day-name" id="day-name"></div>
+        <div class="brand-sub" id="day-date"></div>
+      </div>
+    </div>
+    <div class="clock-time clock-sm" id="day-clock"></div>
+    <button type="button" class="light-btn" id="day-done">
+      <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4H5v16h4"></path><path d="M14 8l4 4-4 4"></path><path d="M18 12H9"></path></svg>
+      Done
+    </button>
+  </header>
+
+  <main class="day-main">
+    <section class="day-left">
+      <div>
+        <div class="muted" style="font-size:16px">You are</div>
+        <div class="day-status" id="day-status"></div>
+        <div class="day-hours" id="day-hours"></div>
+      </div>
+
+      <button type="button" class="action-btn" id="day-main-btn">
+        <span id="day-main-icon" aria-hidden="true"></span>
+        <span class="action-text">
+          <span class="action-label" id="day-main-label"></span>
+          <span class="action-hint" id="day-main-hint"></span>
+        </span>
+      </button>
+
+      <button type="button" class="outline-btn" id="day-secondary-btn" hidden>
+        <svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>
+        Clock out without a break
+      </button>
+
+      <div class="muted small">Pressed the wrong button? Ask your manager — they can correct it.</div>
+    </section>
+
+    <section class="card day-right">
+      <h2>Today</h2>
+      <div id="day-steps"></div>
+      <div class="note">Times are saved on this tablet straight away, even when Wi-Fi is down.</div>
+    </section>
+  </main>
+</section>
+
+<!-- ============================================================ Clock out without a break -->
+<section id="screen-nobreak" class="screen overlay" hidden>
+  <section class="dialog" role="dialog" aria-modal="true" aria-labelledby="nb-title">
+    <div class="dialog-icon">
+      <svg aria-hidden="true" width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#B45309" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h13v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5z"></path><path d="M17 11h1.5a2.5 2.5 0 0 1 0 5H17"></path><path d="M3 3l18 18"></path></svg>
+    </div>
+    <h1 id="nb-title">Clock out without a break?</h1>
+    <p id="nb-body"></p>
+    <div class="dialog-note" id="nb-summary"></div>
+    <div class="dialog-actions">
+      <button type="button" class="outline-btn" id="nb-back">Go back</button>
+      <button type="button" class="dark-btn" id="nb-yes">Yes, clock out</button>
+    </div>
+  </section>
+</section>
+
+<!-- ============================================================ "Break started 12:40 pm" -->
+<section id="screen-confirm" class="screen overlay overlay-confirm" hidden>
+  <div class="confirm-card">
+    <div class="confirm-tick">
+      <svg aria-hidden="true" width="70" height="70" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l5.5 5.5L20 7"></path></svg>
+    </div>
+    <div class="confirm-text" id="confirm-text"></div>
+    <div class="confirm-sub" id="confirm-sub">Saved on this tablet</div>
+  </div>
+</section>
+
+<!-- ============================================================ not connected yet (real setup screen: M3) -->
+<section id="screen-setup" class="screen" hidden>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">
+        <svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>
+      </div>
+      <div><div class="brand-name">ShiftMate</div><div class="brand-sub">Time clock</div></div>
+    </div>
+  </header>
+  <div class="panel">
+    <div class="panel-card">
+      <h1>This tablet is not connected yet</h1>
+      <p>A manager needs to set it up with the web app link and the pairing key from
+         <strong>ShiftMate › Show tablet connection details</strong> in the Google Sheet.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ manager (M3) -->
+<section id="screen-manager" class="screen" hidden>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">
+        <svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>
+      </div>
+      <div><div class="brand-name">Manager</div><div class="brand-sub">ShiftMate</div></div>
+    </div>
+    <div class="topbar-right">
+      <button type="button" class="ghost-btn" id="manager-close">Close</button>
+    </div>
+  </header>
+  <div class="panel">
+    <div class="panel-card">
+      <h1>Manager tools</h1>
+      <p>Connection status, Sync now, Refresh staff list and Change connection arrive in the next release.
+         Staff and times are edited in the Google Sheet.</p>
+    </div>
+  </div>
+</section>
+
+<script src="js/version.js"></script>
+<script src="js/state.js"></script>
+<script src="js/pin.js"></script>
+<script src="js/db.js"></script>
+<script src="js/sync.js"></script>
+<script src="js/ui.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

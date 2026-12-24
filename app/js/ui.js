@@ -1,0 +1,445 @@
+/**
+ * ShiftMate — the staff screens (docs/UI-SPEC.md, docs/design/*.dc.html).
+ *
+ * Home -> PIN -> My day -> (confirm) -> Home, plus the "clock out without a break" dialog.
+ * All the thinking lives in state.js and pin.js; this file only reads IndexedDB, puts
+ * values on screen and turns taps into events. A tap is saved locally before anything
+ * else and the UI never waits for the network (CLAUDE.md rule 1).
+ */
+'use strict';
+var SMUi = (function () {
+  var PIN_IDLE_MS = 30 * 1000;        // PIN screen: 30 s with no input -> Home
+  var DAY_IDLE_MS = 20 * 1000;        // My day: 20 s idle -> Home
+  var CONFIRM_MS = 2 * 1000;          // "Break started 12:40 pm" -> Home
+
+  var SCREENS = ['home', 'pin', 'day', 'nobreak', 'confirm', 'setup', 'manager'];
+
+  var ICON = {
+    in: '<svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4h4v16h-4"></path><path d="M10 8l4 4-4 4"></path><path d="M14 12H3"></path></svg>',
+    break_start: '<svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h13v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5z"></path><path d="M17 11h1.5a2.5 2.5 0 0 1 0 5H17"></path><path d="M8 3v3M12 3v3"></path></svg>',
+    break_end: '<svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"></path><path d="M3 4v5h5"></path></svg>',
+    out: '<svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4H5v16h4"></path><path d="M14 8l4 4-4 4"></path><path d="M18 12H9"></path></svg>',
+  };
+
+  // what is on screen right now
+  var view = {
+    screen: null,
+    empId: null,
+    digits: '',
+    busy: false,          // a tap is being recorded: ignore everything else
+    locked: false,
+  };
+
+  // the last data read from IndexedDB
+  var data = { shopName: '', employees: [], events: [], pending: 0, oldest: null, lastSyncAt: null, locks: {} };
+
+  var timers = { idle: null, confirm: null, lock: null };
+
+  var $ = function (id) { return document.getElementById(id); };
+  var text = function (id, value) { $(id).textContent = value; };
+
+  // ------------------------------------------------------------------ screens
+  function show(name) {
+    SCREENS.forEach(function (s) { $('screen-' + s).hidden = (s !== name); });
+    view.screen = name;
+    clearTimeout(timers.idle);
+    if (name === 'pin') armIdle(PIN_IDLE_MS);
+    if (name === 'day' || name === 'nobreak') armIdle(DAY_IDLE_MS);
+  }
+
+  function armIdle(ms) {
+    clearTimeout(timers.idle);
+    timers.idle = setTimeout(function () { if (!view.busy) goHome(); }, ms);
+  }
+
+  /** Any touch or key press on the PIN and My day screens postpones the idle timeout. */
+  function pokeIdle() {
+    if (view.screen === 'pin') armIdle(PIN_IDLE_MS);
+    else if (view.screen === 'day' || view.screen === 'nobreak') armIdle(DAY_IDLE_MS);
+  }
+
+  function goHome() {
+    view.empId = null;
+    view.digits = '';
+    view.busy = false;
+    clearTimeout(timers.lock);
+    renderHome();
+    show('home');
+  }
+
+  // ------------------------------------------------------------------ data
+  function reload() {
+    return Promise.all([SMDb.getBootstrap(), SMDb.allEvents(), SMDb.getSync(), SMDb.getLocks()])
+      .then(function (r) {
+        var boot = r[0] || {}, outbox = r[1], sync = r[2], locks = r[3];
+        data.shopName = boot.shopName || '';
+        data.employees = boot.employees || [];
+        data.events = SMState.todayOnly(SMState.merge(boot.today, outbox), new Date());
+        data.pending = outbox.length;
+        data.oldest = outbox.length ? outbox[0].tablet_time : null;
+        data.lastSyncAt = sync.lastSyncAt;
+        data.locks = locks;
+        return data;
+      });
+  }
+
+  function employee(empId) {
+    var found = null;
+    data.employees.forEach(function (e) { if (e.id === empId) found = e; });
+    return found;
+  }
+
+  function eventsFor(empId) { return SMState.forEmployee(data.events, empId); }
+
+  // ------------------------------------------------------------------ clocks
+  function tickClocks() {
+    var now = new Date();
+    text('home-clock', SMState.fmtTime(now));
+    text('home-date', SMState.fmtDate(now));
+    text('day-clock', SMState.fmtTime(now));
+  }
+
+  // ------------------------------------------------------------------ Home
+  function renderHome() {
+    var now = new Date();
+    text('home-shop', (data.shopName ? data.shopName + ' · ' : '') + 'Time clock');
+    text('home-summary', SMState.summaryLine(SMState.summary(data.employees, data.events)));
+
+    var grid = $('staff-grid');
+    grid.textContent = '';
+    data.employees.forEach(function (emp) {
+      var st = SMState.statusOf(eventsFor(emp.id));
+      var tile = document.createElement('button');
+      tile.type = 'button';
+      tile.className = 'staff-tile' + (st.state === 'on_break' ? ' is-break' : '');
+      tile.setAttribute('data-emp', emp.id);
+
+      var avatar = document.createElement('div');
+      avatar.className = 'avatar' + (st.state === 'working' ? ' avatar-working'
+        : st.state === 'on_break' ? ' avatar-break' : '');
+      avatar.textContent = SMState.initials(emp.name);
+
+      var body = document.createElement('div');
+      body.className = 'staff-body';
+      var name = document.createElement('div');
+      name.className = 'staff-name';
+      name.textContent = emp.name;
+      var chip = document.createElement('div');
+      chip.className = 'chip' + (st.state === 'working' ? ' chip-working'
+        : st.state === 'on_break' ? ' chip-break' : '');
+      chip.textContent = SMState.statusLine(st);
+      body.appendChild(name);
+      body.appendChild(chip);
+
+      tile.appendChild(avatar);
+      tile.appendChild(body);
+      tile.addEventListener('click', function () { openPin(emp.id); });
+      grid.appendChild(tile);
+    });
+
+    renderConnection(now);
+  }
+
+  /** The offline banner and the footer line (docs/UI-SPEC.md §1). */
+  function renderConnection() {
+    var offline = !navigator.onLine;
+    var waiting = data.pending;
+    var banner = $('home-banner');
+
+    if (offline) {
+      banner.hidden = false;
+      $('home-banner-text').innerHTML = '<strong>Wi-Fi is down.</strong> Keep using the tablet as normal — ' +
+        'times are saved here and ' + waiting + ' ' + (waiting === 1 ? 'entry' : 'entries') +
+        ' will sync when Wi-Fi is back.';
+    } else if (waiting > 0) {
+      banner.hidden = false;
+      $('home-banner-text').innerHTML = '<strong>Catching up.</strong> ' + waiting + ' ' +
+        (waiting === 1 ? 'entry is' : 'entries are') + ' saved here and will sync in a moment.';
+    } else {
+      banner.hidden = true;
+    }
+
+    var synced = data.lastSyncAt ? 'Last synced ' + SMState.fmtTime(new Date(data.lastSyncAt)) : 'Not synced yet';
+    text('foot-sync', synced + ' · ' + waiting + ' waiting');
+    $('foot-dot').className = 'dot' + (offline ? ' dot-offline' : waiting ? ' dot-waiting' : '');
+  }
+
+  // ------------------------------------------------------------------ PIN
+  function openPin(empId) {
+    var emp = employee(empId);
+    if (!emp) return;
+    view.empId = empId;
+    view.digits = '';
+    text('pin-avatar', SMState.initials(emp.name));
+    text('pin-greeting', 'Kia ora, ' + SMState.firstName(emp.name));
+    renderDots();
+    refreshLock();
+    show('pin');
+  }
+
+  function renderDots() {
+    var spans = $('pin-dots').children;
+    for (var i = 0; i < spans.length; i++) spans[i].className = i < view.digits.length ? 'on' : '';
+    $('pin-dots').setAttribute('aria-label', view.digits.length + ' of 4 digits entered');
+    $('pin-submit').disabled = view.digits.length !== 4 || view.locked;
+  }
+
+  /** Show the lock, and lift it by itself the second it runs out. */
+  function refreshLock() {
+    clearTimeout(timers.lock);
+    var wasLocked = view.locked;
+    view.locked = SMPin.lockedMsLeft(data.locks, view.empId, Date.now()) > 0;
+    $('keypad').toggleAttribute('inert', view.locked);
+    if (view.locked) {
+      setError('Sign-in locked for 1 minute', !wasLocked);
+      timers.lock = setTimeout(refreshLock, 1000);     // lift it the moment the minute is up
+    } else if (wasLocked) {
+      setError('');
+    }
+    renderDots();
+  }
+
+  function setError(message, shake) {
+    text('pin-error', message);
+    if (message && shake !== false) {
+      var card = document.querySelector('.pin-id');
+      card.classList.remove('shake');
+      void card.offsetWidth;                           // restart the animation
+      card.classList.add('shake');
+    }
+  }
+
+  function pressKey(key) {
+    pokeIdle();
+    if (view.locked || view.busy) return;
+    if (key === 'clear') { view.digits = ''; renderDots(); return; }
+    if (key === 'back') { view.digits = view.digits.slice(0, -1); renderDots(); return; }
+    if (view.digits.length >= 4) return;
+    view.digits += key;
+    renderDots();
+    if (view.digits.length === 4) submitPin();        // auto-submit on the 4th digit
+  }
+
+  function submitPin() {
+    if (view.locked || view.busy || view.digits.length !== 4) return;
+    var empId = view.empId, pin = view.digits;
+    var emp = employee(empId);
+    view.busy = true;
+    $('keypad').toggleAttribute('inert', true);
+
+    return SMDb.getConn().then(function (conn) {
+      return SMPin.verify(SMPin.browserSha256Hex, conn ? conn.key : '', empId, pin, emp && emp.pinHash);
+    }).then(function (ok) {
+      var attempt = SMPin.registerAttempt(data.locks, empId, Date.now(), ok);
+      data.locks = attempt.locks;
+      return SMDb.setLocks(attempt.locks).then(function () { return attempt; });
+    }).then(function (attempt) {
+      view.busy = false;
+      view.digits = '';
+      if (attempt.ok) { setError(''); openDay(empId); return; }
+      $('keypad').toggleAttribute('inert', false);
+      if (attempt.locked) refreshLock();
+      else { setError("That PIN didn't match"); renderDots(); }
+    }).catch(function () {
+      view.busy = false;
+      view.digits = '';
+      $('keypad').toggleAttribute('inert', false);
+      setError("That PIN didn't match");
+      renderDots();
+    });
+  }
+
+  // ------------------------------------------------------------------ My day
+  function openDay(empId) {
+    view.empId = empId;
+    renderDay();
+    show('day');
+  }
+
+  function renderDay() {
+    var emp = employee(view.empId);
+    if (!emp) return goHome();
+    var now = new Date();
+    var evs = eventsFor(view.empId);
+    var st = SMState.statusOf(evs);
+    var next = SMState.nextAction(evs);
+
+    var dayAvatar = $('day-avatar');
+    dayAvatar.textContent = SMState.initials(emp.name);
+    dayAvatar.className = 'avatar' + (st.state === 'on_break' ? ' avatar-break'
+      : st.state === 'finished' || st.state === 'not_in' ? '' : ' avatar-working');
+    text('day-name', emp.name);
+    text('day-date', SMState.fmtDate(now));
+
+    var statusWords = { working: 'Working · since ' + SMState.fmtTime(st.inAt),
+                        on_break: 'On break · since ' + SMState.fmtTime(st.since),
+                        finished: 'Finished · out ' + SMState.fmtTime(st.since),
+                        not_in: 'Not in yet' };
+    var status = $('day-status');
+    status.textContent = statusWords[st.state];
+    status.className = 'day-status' + (st.state === 'on_break' ? ' is-break'
+      : st.state === 'working' ? '' : ' is-idle');
+    text('day-hours', SMState.fmtDuration(SMState.workedMinutes(evs, now)) + ' so far today');
+
+    var main = SMState.mainButton(next.main);
+    var btn = $('day-main-btn');
+    btn.className = 'action-btn act-' + next.main;
+    btn.disabled = false;
+    $('day-main-icon').innerHTML = ICON[next.main] || '';
+    text('day-main-label', main.label);
+    text('day-main-hint', main.hint);
+
+    var secondary = $('day-secondary-btn');
+    secondary.hidden = next.secondary !== 'no_break';
+    secondary.disabled = false;
+
+    var steps = $('day-steps');
+    steps.textContent = '';
+    SMState.todaySteps(evs).forEach(function (s) {
+      var row = document.createElement('div');
+      row.className = 'step is-' + s.state;
+      var n = document.createElement('div');
+      n.className = 'step-n';
+      n.setAttribute('aria-hidden', 'true');
+      n.textContent = s.n;
+      var label = document.createElement('div');
+      label.className = 'step-label';
+      label.textContent = s.label;
+      var time = document.createElement('div');
+      time.className = 'step-time';
+      time.textContent = s.time;
+      row.appendChild(n);
+      row.appendChild(label);
+      row.appendChild(time);
+      steps.appendChild(row);
+    });
+  }
+
+  // ------------------------------------------------------------------ taps
+  /**
+   * One tap: disable the button straight away so a second press cannot register, save the
+   * event(s) to IndexedDB, then show the confirmation. The sync runs in the background.
+   */
+  function tap(action) {
+    if (view.busy) return Promise.resolve();
+    view.busy = true;
+    $('day-main-btn').disabled = true;
+    $('day-secondary-btn').disabled = true;
+    clearTimeout(timers.idle);
+
+    var now = new Date();
+    var events = action === 'no_break'
+      ? SMState.noBreakPair(view.empId, now, crypto.randomUUID(), crypto.randomUUID())
+      : [SMState.makeEvent(view.empId, action, now, crypto.randomUUID())];
+
+    return SMSync.record(events)
+      .then(function () { return reload(); })
+      .then(function () {
+        showConfirm(action === 'no_break' ? 'out' : action, now);
+      })
+      .catch(function () {
+        view.busy = false;
+        renderDay();
+      });
+  }
+
+  function showConfirm(action, when) {
+    text('confirm-text', SMState.confirmText(action, when));
+    show('confirm');
+    clearTimeout(timers.confirm);
+    timers.confirm = setTimeout(function () {
+      view.busy = false;
+      goHome();
+    }, CONFIRM_MS);
+  }
+
+  // ------------------------------------------------------------------ no-break dialog
+  function openNoBreak() {
+    var emp = employee(view.empId);
+    var evs = eventsFor(view.empId);
+    var now = new Date();
+    var st = SMState.statusOf(evs);
+    $('nb-body').innerHTML = SMState.firstName(emp.name) + ', you haven’t recorded a break today. ' +
+      'Your weekly report will show <strong>“No break”</strong> for today.';
+    text('nb-summary', 'Today: In ' + SMState.fmtTime(st.inAt) + ' → Out ' + SMState.fmtTime(now) +
+      ' · ' + SMState.fmtDuration(SMState.workedMinutes(evs, now)));
+    show('nobreak');
+  }
+
+  // ------------------------------------------------------------------ wiring
+  function buildKeypad() {
+    var keys = [
+      { k: '1' }, { k: '2' }, { k: '3' }, { k: '4' }, { k: '5' }, { k: '6' },
+      { k: '7' }, { k: '8' }, { k: '9' },
+      { k: 'clear', text: 'Clear', label: 'Clear PIN', soft: true },
+      { k: '0' },
+      { k: 'back', text: '⌫', label: 'Delete last digit', soft: true, glyph: true },
+    ];
+    var pad = $('keypad');
+    pad.textContent = '';
+    keys.forEach(function (key) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'key' + (key.soft ? ' key-soft' : '') + (key.glyph ? ' key-wide-glyph' : '');
+      b.textContent = key.text || key.k;
+      b.setAttribute('aria-label', key.label || ('Digit ' + key.k));
+      b.setAttribute('data-key', key.k);
+      b.addEventListener('click', function () { pressKey(key.k); });
+      pad.appendChild(b);
+    });
+  }
+
+  function wire() {
+    buildKeypad();
+    $('pin-back').addEventListener('click', goHome);
+    $('pin-submit').addEventListener('click', submitPin);
+    $('day-done').addEventListener('click', goHome);
+    $('day-main-btn').addEventListener('click', function () {
+      var next = SMState.nextAction(eventsFor(view.empId));
+      tap(next.main);
+    });
+    $('day-secondary-btn').addEventListener('click', function () {
+      if (view.busy) return;
+      openNoBreak();
+    });
+    $('nb-back').addEventListener('click', function () { renderDay(); show('day'); });
+    $('nb-yes').addEventListener('click', function () { tap('no_break'); });
+    $('btn-manager').addEventListener('click', function () { show('manager'); });
+    $('manager-close').addEventListener('click', goHome);
+
+    ['pointerdown', 'keydown'].forEach(function (type) {
+      document.addEventListener(type, pokeIdle, true);
+    });
+    document.addEventListener('keydown', function (e) {
+      if (view.screen !== 'pin') return;
+      if (/^[0-9]$/.test(e.key)) pressKey(e.key);
+      else if (e.key === 'Backspace') pressKey('back');
+      else if (e.key === 'Escape') goHome();
+    });
+
+    window.addEventListener('online', renderConnection);
+    window.addEventListener('offline', renderConnection);
+  }
+
+  /**
+   * Re-draw whatever is on screen after a sync, a bootstrap or a tap. While a tap is being
+   * recorded nothing is re-drawn: renderDay() would re-enable the button we just disabled.
+   */
+  function refresh() {
+    return reload().then(function () {
+      if (view.busy) renderConnection();
+      else if (view.screen === 'home') renderHome();
+      else if (view.screen === 'day') renderDay();
+      else renderConnection();
+    });
+  }
+
+  return {
+    PIN_IDLE_MS: PIN_IDLE_MS, DAY_IDLE_MS: DAY_IDLE_MS, CONFIRM_MS: CONFIRM_MS,
+    wire: wire, show: show, goHome: goHome, reload: reload, refresh: refresh,
+    renderHome: renderHome, renderConnection: renderConnection, tickClocks: tickClocks,
+    view: view, data: data,
+  };
+})();
+
+if (typeof module !== 'undefined') module.exports = SMUi;
