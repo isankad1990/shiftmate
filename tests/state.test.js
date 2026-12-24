@@ -1,0 +1,256 @@
+// Unit tests for app/js/state.js (run: node --test tests/*.test.js)
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const { load, localParts, nz } = require('./helpers');
+
+const S = load('app/js/state.js');
+S.setLocalParts(localParts);
+
+// the backend's shift rules, to check the tablet agrees with the weekly report
+const SM = load('backend/Logic.gs');
+SM.setLocalParts(localParts);
+
+let seq = 0;
+/** An event as state.js sees it after merge(): time is a Date. */
+const ev = (action, hms, { emp = 'E001', day = 9, id = null } = {}) =>
+  ({ event_id: id || `ev${++seq}`, emp_id: emp, action, time: nz(day, hms) });
+
+// ------------------------------------------------------------------ next action (docs/API.md table)
+test('next action: nothing today -> In, no secondary', () => {
+  assert.deepStrictEqual(S.nextAction([]), { main: 'in', secondary: null });
+});
+
+test('next action: after In -> Start break, with the no-break secondary', () => {
+  assert.deepStrictEqual(S.nextAction([ev('in', '08:31')]), { main: 'break_start', secondary: 'no_break' });
+});
+
+test('next action: after Break start -> End break, no secondary', () => {
+  const evs = [ev('in', '08:31'), ev('break_start', '12:40')];
+  assert.deepStrictEqual(S.nextAction(evs), { main: 'break_end', secondary: null });
+});
+
+test('next action: after Break end -> Out', () => {
+  const evs = [ev('in', '08:31'), ev('break_start', '12:40'), ev('break_end', '13:10')];
+  assert.deepStrictEqual(S.nextAction(evs), { main: 'out', secondary: null });
+});
+
+test('next action: after Out -> In again (a second shift the same day is allowed)', () => {
+  const evs = [ev('in', '08:31'), ev('break_start', '12:40'), ev('break_end', '13:10'), ev('out', '16:00')];
+  assert.deepStrictEqual(S.nextAction(evs), { main: 'in', secondary: null });
+});
+
+test('next action: In + no_break with the Out row deleted by a manager -> Out', () => {
+  // the API table has no row for no_break; decided from the shift's actions instead
+  const evs = [ev('in', '08:31'), ev('no_break', '12:51:59.999')];
+  assert.deepStrictEqual(S.nextAction(evs), { main: 'out', secondary: null });
+});
+
+test('next action: a double-tapped Break start after Break end still shows Out', () => {
+  // the 2-minute rule makes the third tap an extra, so "last action" alone would be wrong
+  const evs = [ev('in', '08:31'), ev('break_start', '12:40'), ev('break_end', '12:41'),
+               ev('break_start', '12:41:30')];
+  assert.strictEqual(S.shiftsOf(evs)[0].extra.length, 1);
+  assert.deepStrictEqual(S.nextAction(evs), { main: 'out', secondary: null });
+});
+
+test('next action: a break started with no In still asks to End break', () => {
+  assert.deepStrictEqual(S.nextAction([ev('break_start', '12:40')]), { main: 'break_end', secondary: null });
+});
+
+// ------------------------------------------------------------------ merge
+test('merge: the server copy and the local copy of one tap are kept once', () => {
+  const server = [{ event_id: 'a1', emp_id: 'E001', action: 'in', time: '2026-12-09T08:31:00.000Z' }];
+  const outbox = [{ event_id: 'a1', emp_id: 'E001', action: 'in', tablet_time: '2026-12-09T08:31:00.000Z' },
+                  { event_id: 'a2', emp_id: 'E001', action: 'break_start', tablet_time: '2026-12-09T12:40:00.000Z' }];
+  const merged = S.merge(server, outbox);
+  assert.strictEqual(merged.length, 2);
+  assert.deepStrictEqual(merged.map((e) => e.event_id), ['a1', 'a2']);
+  assert.ok(merged[0].time instanceof Date, 'time is normalised to a Date on both shapes');
+});
+
+test('merge: taps that synced out of order come back sorted by time', () => {
+  const outbox = [
+    { event_id: 'c', emp_id: 'E001', action: 'out', tablet_time: '2026-12-09T03:00:00.000Z' },
+    { event_id: 'a', emp_id: 'E001', action: 'in', tablet_time: '2026-12-08T19:31:00.000Z' },
+    { event_id: 'b', emp_id: 'E001', action: 'break_start', tablet_time: '2026-12-08T23:40:00.000Z' },
+  ];
+  assert.deepStrictEqual(S.merge([], outbox).map((e) => e.event_id), ['a', 'b', 'c']);
+});
+
+test('merge: an unknown action or a broken time is left out of the display', () => {
+  const rows = [
+    { event_id: 'x', emp_id: 'E001', action: 'teabreak', tablet_time: '2026-12-09T08:31:00.000Z' },
+    { event_id: 'y', emp_id: 'E001', action: 'in', tablet_time: 'not a time' },
+    { event_id: 'z', emp_id: 'E001', action: 'in', tablet_time: '2026-12-09T08:31:00.000Z' },
+  ];
+  assert.deepStrictEqual(S.merge([], rows).map((e) => e.event_id), ['z']);
+});
+
+test('todayOnly hides earlier days from the screens (sync still sends them)', () => {
+  const evs = [ev('in', '09:00', { day: 8 }), ev('in', '08:31', { day: 9 })];
+  const today = S.todayOnly(evs, nz(9, '12:00'));
+  assert.strictEqual(today.length, 1);
+  assert.strictEqual(S.day(today[0].time), '2026-12-09');
+  // yesterday's unfinished shift must not make the tile say "Working" today
+  assert.deepStrictEqual(S.nextAction(S.forEmployee(today, 'E001')), { main: 'break_start', secondary: 'no_break' });
+});
+
+// ------------------------------------------------------------------ status
+test('status and Home status line for each of the four states', () => {
+  const inAt = ev('in', '07:58');
+  assert.strictEqual(S.statusLine(S.statusOf([])), 'Not in yet');
+  assert.strictEqual(S.statusLine(S.statusOf([inAt])), 'Working · in 7:58 am');
+  assert.strictEqual(S.statusLine(S.statusOf([inAt, ev('break_start', '12:40')])), 'On break · since 12:40 pm');
+  assert.strictEqual(S.statusLine(S.statusOf([inAt, ev('break_start', '12:40'), ev('break_end', '13:10')])),
+    'Working · in 7:58 am');
+  assert.strictEqual(S.statusLine(S.statusOf([ev('in', '07:00'), ev('out', '11:30')])), 'Finished · out 11:30 am');
+});
+
+test('status: back from a break counts as working again', () => {
+  const evs = [ev('in', '08:31'), ev('break_start', '12:40'), ev('break_end', '13:10')];
+  assert.strictEqual(S.statusOf(evs).state, 'working');
+});
+
+// ------------------------------------------------------------------ hours so far
+test('worked minutes: clocked in, no break yet', () => {
+  assert.strictEqual(S.workedMinutes([ev('in', '08:31')], nz(9, '12:52')), 4 * 60 + 21);
+  assert.strictEqual(S.fmtDuration(4 * 60 + 21), '4 h 21 m');
+});
+
+test('worked minutes: a finished break is taken off', () => {
+  const evs = [ev('in', '08:31'), ev('break_start', '12:40'), ev('break_end', '13:10')];
+  assert.strictEqual(S.workedMinutes(evs, nz(9, '14:00')), (5 * 60 + 29) - 30);
+});
+
+test('worked minutes: a break in progress stops the clock', () => {
+  const evs = [ev('in', '08:31'), ev('break_start', '12:40')];
+  assert.strictEqual(S.workedMinutes(evs, nz(9, '13:00')), 4 * 60 + 9);
+});
+
+test('worked minutes: a finished shift stops at Out, and two shifts add up', () => {
+  const evs = [ev('in', '08:00'), ev('out', '10:00'), ev('in', '13:00'), ev('out', '14:30')];
+  assert.strictEqual(S.workedMinutes(evs, nz(9, '18:00')), 210);
+});
+
+// ------------------------------------------------------------------ taps the tablet creates
+test('no_break is stamped 1 ms before the matching out', () => {
+  const [noBreak, out] = S.noBreakPair('E001', nz(9, '12:52'), 'u1', 'u2');
+  assert.strictEqual(noBreak.action, 'no_break');
+  assert.strictEqual(out.action, 'out');
+  assert.strictEqual(new Date(out.tablet_time) - new Date(noBreak.tablet_time), 1);
+  assert.strictEqual(noBreak.tablet_time, '2026-12-08T23:51:59.999Z');
+});
+
+test('makeEvent has exactly the fields docs/API.md posts', () => {
+  const e = S.makeEvent('E001', 'in', nz(9, '08:31'), 'uuid-1');
+  assert.deepStrictEqual(Object.keys(e).sort(), ['action', 'emp_id', 'event_id', 'tablet_time']);
+  assert.deepStrictEqual(e, { event_id: 'uuid-1', emp_id: 'E001', action: 'in',
+                              tablet_time: '2026-12-08T19:31:00.000Z' });
+});
+
+// ------------------------------------------------------------------ Home summary and lists
+test('summary counts who is working and who is on a break', () => {
+  const staff = [{ id: 'E001' }, { id: 'E002' }, { id: 'E003' }, { id: 'E004' }];
+  const evs = [
+    ev('in', '08:00', { emp: 'E001' }),
+    ev('in', '08:05', { emp: 'E002' }), ev('break_start', '12:40', { emp: 'E002' }),
+    ev('in', '08:10', { emp: 'E003' }), ev('out', '11:30', { emp: 'E003' }),
+  ];
+  assert.deepStrictEqual(S.summary(staff, evs), { working: 1, onBreak: 1 });
+  assert.strictEqual(S.summaryLine({ working: 3, onBreak: 1 }), '3 working now · 1 on break');
+  assert.strictEqual(S.summaryLine({ working: 2, onBreak: 0 }), '2 working now');
+});
+
+test('the Today list shows the taps recorded so far', () => {
+  const evs = [ev('in', '08:31'), ev('break_start', '12:40'), ev('break_end', '13:10')];
+  assert.deepStrictEqual(S.todayList(evs).map((r) => [r.label, r.text]),
+    [['In', '8:31 am'], ['Break start', '12:40 pm'], ['Break end', '1:10 pm']]);
+});
+
+test('the Today list of a no-break shift says "No break"', () => {
+  const [noBreak, out] = S.noBreakPair('E001', nz(9, '12:52'), 'u1', 'u2');
+  const evs = S.merge([], [S.makeEvent('E001', 'in', nz(9, '08:31'), 'u0'), noBreak, out]);
+  assert.deepStrictEqual(S.todayList(evs).map((r) => [r.label, r.text]),
+    [['In', '8:31 am'], ['Break', 'No break'], ['Out', '12:52 pm']]);
+});
+
+// ------------------------------------------------------------------ formatting (mock-up wording)
+test('times, durations, dates and initials match the mock-ups', () => {
+  assert.strictEqual(S.fmtTime(nz(9, '07:58')), '7:58 am');
+  assert.strictEqual(S.fmtTime(nz(9, '12:52')), '12:52 pm');
+  assert.strictEqual(S.fmtTime(nz(9, '00:05')), '12:05 am');
+  assert.strictEqual(S.fmtTime(nz(9, '13:10')), '1:10 pm');
+  assert.strictEqual(S.fmtDuration(0), '0 m');
+  assert.strictEqual(S.fmtDuration(59), '59 m');
+  assert.strictEqual(S.fmtDuration(120), '2 h 0 m');
+  assert.strictEqual(S.fmtDate(nz(9, '12:52')), 'Wednesday 9 December');
+  assert.strictEqual(S.initials('Priya Shah'), 'PS');
+  assert.strictEqual(S.initials('Aroha'), 'A');
+  assert.strictEqual(S.firstName('Ben Carter'), 'Ben');
+});
+
+test('times are shown in shop time even if the tablet time zone is wrong', () => {
+  // 8:31 am NZDT, written as UTC: the tablet must still say 8:31 am
+  assert.strictEqual(S.fmtTime(new Date('2026-12-08T19:31:00.000Z')), '8:31 am');
+});
+
+// ------------------------------------------------------------------ agreement with backend/Logic.gs
+// The tablet's buttons and the weekly report must read the same taps the same way.
+const SCENARIOS = {
+  'a normal shift': ['in 08:31', 'break_start 12:40', 'break_end 13:10', 'out 17:02'],
+  'a confirmed no-break shift': ['in 08:31', 'no_break 12:51:59.999', 'out 12:52'],
+  'no_break arriving after Out at the same moment': ['in 08:31', 'out 12:52', 'no_break 12:52'],
+  'a double-tapped In': ['in 08:31', 'in 08:31:30', 'break_start 12:40', 'out 17:02'],
+  'a double-tapped Out': ['in 08:31', 'out 17:02', 'out 17:02:30'],
+  'a second Break start right after Break end': ['in 08:31', 'break_start 12:40', 'break_end 12:41',
+                                                 'break_start 12:41:30'],
+  'a genuine second shift the same day': ['in 08:00', 'out 10:00', 'in 13:00', 'out 14:30'],
+  'a break with no In': ['break_start 12:40', 'break_end 13:10', 'out 17:02'],
+  'forgot to clock out': ['in 08:31', 'break_start 12:40', 'break_end 13:10'],
+  'taps that arrived out of order': ['out 17:02', 'in 08:31', 'break_end 13:10', 'break_start 12:40'],
+  'an open shift closed by the next day': ['in 08:31@8', 'in 09:00@9', 'out 17:00@9'],
+};
+
+const parse = (spec) => {
+  const [action, rest] = spec.split(' ');
+  const [hms, day] = rest.split('@');
+  return ev(action, hms, { day: day ? Number(day) : 9 });
+};
+
+const summarise = (s) => ({
+  date: s.date,
+  in: s.in ? s.in.time.toISOString() : null,
+  break_start: s.break_start ? s.break_start.time.toISOString() : null,
+  break_end: s.break_end ? s.break_end.time.toISOString() : null,
+  out: s.out ? s.out.time.toISOString() : null,
+  noBreak: s.noBreak,
+  extra: s.extra.length,
+});
+
+for (const [name, spec] of Object.entries(SCENARIOS)) {
+  test(`tablet and backend agree on the shifts: ${name}`, () => {
+    const events = spec.map(parse);
+    const mine = S.shiftsOf(events).map(summarise);
+    const theirs = SM.buildShifts(events.map((e) => ({ ...e }))).map(summarise);
+    assert.deepStrictEqual(mine, theirs);
+  });
+}
+
+test('tablet and backend agree once every scenario is replayed twice (duplicate sync)', () => {
+  for (const spec of Object.values(SCENARIOS)) {
+    const events = spec.map(parse);
+    const twice = events.concat(events.map((e) => ({ ...e, event_id: e.event_id })));
+    const mine = S.shiftsOf(twice).map(summarise);
+    const theirs = SM.buildShifts(twice.map((e) => ({ ...e }))).map(summarise);
+    assert.deepStrictEqual(mine, theirs);
+  }
+});
+
+test('the open shift the buttons use is the last shift the backend would build', () => {
+  const events = ['in 08:31', 'break_start 12:40'].map(parse);
+  const theirs = SM.buildShifts(events.map((e) => ({ ...e })));
+  const mine = S.shiftsOf(events);
+  assert.strictEqual(mine.length, theirs.length);
+  assert.strictEqual(S.openShiftOf(mine).break_start.event_id, theirs[theirs.length - 1].break_start.event_id);
+});

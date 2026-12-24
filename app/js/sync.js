@@ -1,0 +1,160 @@
+/**
+ * ShiftMate — talking to the Apps Script web app (docs/API.md).
+ *
+ * Three calls, all CORS-safe: Apps Script answers with a 302 to script.googleusercontent.com
+ * and cannot answer a preflight, so the POST body is a plain string (which the browser sends
+ * as text/plain) and NO custom header is ever set (CLAUDE.md rule 3).
+ *
+ * Sync is at-least-once and idempotent: send everything waiting, delete only the ids the
+ * server lists in `accepted`, re-send the rest later. The server dedupes by event_id, so a
+ * lost reply costs one extra send and never a duplicate row.
+ *
+ * Browser-only: covered by the end-to-end tests, not the Node unit tests.
+ */
+'use strict';
+var SMSync = (function () {
+  var SYNC_EVERY_MS = 30 * 1000;
+  var HEARTBEAT_EVERY_MS = 5 * 60 * 1000;
+  var BOOTSTRAP_EVERY_MS = 10 * 60 * 1000;
+  var MAX_CHAIN = 20;                 // stop the follow-up sync from looping without end
+
+  var running = false;
+  var started = false;
+  var listeners = [];
+
+  /** The UI re-renders from these; it never waits for a sync to finish. */
+  function onChange(fn) { listeners.push(fn); }
+  function emit(info) {
+    listeners.forEach(function (fn) { try { fn(info); } catch (err) { /* a listener must not break sync */ } });
+  }
+
+  // ------------------------------------------------------------------ requests
+  function getJson(url) {
+    return fetch(url, { redirect: 'follow' }).then(function (res) { return res.json(); });
+  }
+
+  /** GET ?key= — health check, used by the setup screen. */
+  function health(conn) {
+    return getJson(conn.url + '?key=' + encodeURIComponent(conn.key));
+  }
+
+  /** GET ?key=&op=bootstrap — shop name, employees with pinHash, today's taps. */
+  function fetchBootstrap(conn) {
+    return getJson(conn.url + '?key=' + encodeURIComponent(conn.key) + '&op=bootstrap');
+  }
+
+  /** POST — string body, no headers. `events: []` with a status is a valid heartbeat. */
+  function postBatch(conn, events, status) {
+    return fetch(conn.url, {
+      method: 'POST',
+      body: JSON.stringify({ key: conn.key, device: conn.device, events: events, status: status }),
+      redirect: 'follow',
+    }).then(function (res) { return res.json(); });
+  }
+
+  function buildStatus() {
+    return Promise.all([SMDb.pendingInfo(), SMDb.getPersisted()]).then(function (r) {
+      return { pending: r[0].pending, oldest: r[0].oldest, persisted: r[1], version: APP_VERSION };
+    });
+  }
+
+  // ------------------------------------------------------------------ sync
+  /**
+   * One pass: send every waiting tap oldest first, delete exactly what came back in
+   * `accepted`. With opts.force it posts even when nothing is waiting — that is the
+   * heartbeat, which the Sheet needs to know the tablet is alive.
+   *
+   * CLAUDE.md rule 4: if the pass succeeded and the outbox is still not empty, go again
+   * at once (a tap made during a sync must not wait 30 s for the next timer). On failure
+   * we stop — the outbox stays full when the server is unreachable, and retrying straight
+   * away would spin.
+   */
+  function syncNow(reason, opts) {
+    var force = !!(opts && opts.force);
+    var depth = (opts && opts.depth) || 0;
+    if (running) return Promise.resolve({ skipped: 'already running' });
+    running = true;
+
+    return SMDb.getConn().then(function (conn) {
+      if (!conn) return { skipped: 'not set up' };
+      return Promise.all([SMDb.allEvents(), buildStatus()]).then(function (r) {
+        var events = r[0], status = r[1];
+        if (!events.length && !force) return { skipped: 'nothing waiting' };
+        return postBatch(conn, events, status).then(function (data) {
+          if (!data || !data.ok) throw new Error((data && data.error) || 'server said no');
+          var accepted = data.accepted || [];
+          return SMDb.deleteEvents(accepted)
+            .then(function () { return SMDb.setSync({ lastSyncAt: new Date().toISOString(), lastError: null }); })
+            .then(function () { return { ok: true, accepted: accepted.length, inserted: data.inserted || 0 }; });
+        });
+      });
+    }).catch(function (err) {
+      var message = err && err.message ? err.message : String(err);
+      return SMDb.setSync({ lastError: message }).then(function () { return { ok: false, error: message }; });
+    }).then(function (result) {
+      running = false;
+      emit({ reason: reason, result: result });
+      if (result && result.ok && depth < MAX_CHAIN) {
+        return SMDb.pendingInfo().then(function (p) {
+          return p.pending > 0 ? syncNow(reason + '+again', { depth: depth + 1 }) : result;
+        });
+      }
+      return result;
+    });
+  }
+
+  /** CLAUDE.md rule 8: every 5 minutes, even with an empty outbox. */
+  function heartbeat() { return syncNow('heartbeat', { force: true }); }
+
+  function refreshBootstrap() {
+    return SMDb.getConn().then(function (conn) {
+      if (!conn) return { skipped: 'not set up' };
+      return fetchBootstrap(conn).then(function (data) {
+        if (!data || !data.ok) throw new Error((data && data.error) || 'server said no');
+        return SMDb.setBootstrap(data)
+          .then(function () {
+            return SMDb.setSync({ lastBootstrapAt: new Date().toISOString(),
+                                  serverTime: data.serverTime || null, lastError: null });
+          })
+          .then(function () { return { ok: true, employees: (data.employees || []).length }; });
+      });
+    }).catch(function (err) {
+      return { ok: false, error: err && err.message ? err.message : String(err) };
+    }).then(function (result) {
+      emit({ reason: 'bootstrap', result: result });
+      return result;
+    });
+  }
+
+  /**
+   * Save taps locally, then start a sync. Deliberately does not wait for the sync:
+   * the UI carries on the moment IndexedDB has the taps (CLAUDE.md rule 1).
+   */
+  function record(events) {
+    return SMDb.addEvents(events).then(function () {
+      emit({ reason: 'tap' });
+      syncNow('tap');
+      return events;
+    });
+  }
+
+  function start() {
+    if (started) return;
+    started = true;
+    window.addEventListener('online', function () { syncNow('online'); refreshBootstrap(); });
+    window.addEventListener('offline', function () { emit({ reason: 'offline' }); });
+    setInterval(function () { syncNow('timer'); }, SYNC_EVERY_MS);
+    setInterval(heartbeat, HEARTBEAT_EVERY_MS);
+    setInterval(refreshBootstrap, BOOTSTRAP_EVERY_MS);
+  }
+
+  return {
+    SYNC_EVERY_MS: SYNC_EVERY_MS, HEARTBEAT_EVERY_MS: HEARTBEAT_EVERY_MS,
+    BOOTSTRAP_EVERY_MS: BOOTSTRAP_EVERY_MS,
+    health: health, fetchBootstrap: fetchBootstrap, postBatch: postBatch, buildStatus: buildStatus,
+    syncNow: syncNow, heartbeat: heartbeat, refreshBootstrap: refreshBootstrap, record: record,
+    onChange: onChange, start: start,
+  };
+})();
+
+if (typeof module !== 'undefined') module.exports = SMSync;

@@ -1,0 +1,175 @@
+/**
+ * ShiftMate — local storage on the tablet (IndexedDB).
+ *
+ * Three stores:
+ *   outbox    taps waiting to be sent, keyPath event_id. Written BEFORE any network
+ *             call (CLAUDE.md rule 1) and deleted only once the server lists the id
+ *             in `accepted` (rule 2).
+ *   cache     the last bootstrap: employees (with pinHash), today's server-side taps,
+ *             shop name. This is what makes PIN checks and "who is working" work with
+ *             no Wi-Fi (rule 6).
+ *   settings  connection (url, pairing key, device name), the PIN lockout counters,
+ *             whether storage is persisted, and the last sync/bootstrap results.
+ *
+ * Browser-only: covered by the end-to-end tests, not the Node unit tests.
+ */
+'use strict';
+var SMDb = (function () {
+  var DB_NAME = 'shiftmate';
+  var DB_VERSION = 1;
+  var OUTBOX = 'outbox', CACHE = 'cache', SETTINGS = 'settings';
+  var dbp = null;
+
+  function open() {
+    if (dbp) return dbp;
+    dbp = new Promise(function (resolve, reject) {
+      var req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = function () {
+        var db = req.result;
+        if (!db.objectStoreNames.contains(OUTBOX)) db.createObjectStore(OUTBOX, { keyPath: 'event_id' });
+        if (!db.objectStoreNames.contains(CACHE)) db.createObjectStore(CACHE, { keyPath: 'k' });
+        if (!db.objectStoreNames.contains(SETTINGS)) db.createObjectStore(SETTINGS, { keyPath: 'k' });
+      };
+      req.onsuccess = function () { resolve(req.result); };
+      req.onerror = function () { reject(req.error); };
+    });
+    return dbp;
+  }
+
+  function tx(store, mode, fn) {
+    return open().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var t = db.transaction(store, mode);
+        var req = fn(t.objectStore(store));
+        t.oncomplete = function () { resolve(req ? req.result : undefined); };
+        t.onerror = function () { reject(t.error); };
+        t.onabort = function () { reject(t.error); };
+      });
+    });
+  }
+
+  function getRow(store, k) { return tx(store, 'readonly', function (s) { return s.get(k); }); }
+  function putRow(store, row) { return tx(store, 'readwrite', function (s) { return s.put(row); }); }
+  function delRow(store, k) { return tx(store, 'readwrite', function (s) { return s.delete(k); }); }
+
+  // ------------------------------------------------------------------ outbox
+  /**
+   * Save taps. One transaction, so the no_break + out pair lands together or not at all.
+   * put(), not add(), so re-saving the same event_id can never throw.
+   */
+  function addEvents(events) {
+    return tx(OUTBOX, 'readwrite', function (s) {
+      (events || []).forEach(function (ev) { s.put(ev); });
+      return null;
+    });
+  }
+
+  function addEvent(ev) { return addEvents([ev]); }
+
+  /**
+   * EVERY waiting tap, oldest first (CLAUDE.md rule 4 — send sorted by tablet_time).
+   * Includes taps from earlier days: those must still be sent. Only the display layer
+   * narrows to today, via SMState.todayOnly().
+   */
+  function allEvents() {
+    return tx(OUTBOX, 'readonly', function (s) { return s.getAll(); }).then(function (rows) {
+      return (rows || []).sort(function (a, b) {
+        var x = String(a.tablet_time), y = String(b.tablet_time);
+        return x < y ? -1 : x > y ? 1 : 0;      // ISO strings with fixed ms sort as times
+      });
+    });
+  }
+
+  function deleteEvents(ids) {
+    if (!ids || !ids.length) return Promise.resolve();
+    return tx(OUTBOX, 'readwrite', function (s) {
+      ids.forEach(function (id) { s.delete(id); });
+      return null;
+    });
+  }
+
+  /** What the heartbeat reports: how many are waiting and since when. */
+  function pendingInfo() {
+    return allEvents().then(function (rows) {
+      return { pending: rows.length, oldest: rows.length ? rows[0].tablet_time : null };
+    });
+  }
+
+  // ------------------------------------------------------------------ connection
+  /**
+   * url + pairing key + device name. The pairing key doubles as the owner's master code
+   * on the Manager screen ("Use pairing key"), so nothing else needs storing for that.
+   */
+  function getConn() {
+    return getRow(SETTINGS, 'conn').then(function (r) {
+      return r && r.url ? { url: r.url, key: r.key, device: r.device } : null;
+    });
+  }
+
+  function setConn(c) {
+    return putRow(SETTINGS, { k: 'conn', url: String(c.url || '').trim(),
+                              key: String(c.key || '').trim(), device: String(c.device || '').trim() });
+  }
+
+  function clearConn() { return delRow(SETTINGS, 'conn'); }
+
+  // ------------------------------------------------------------------ bootstrap cache
+  function getBootstrap() {
+    return getRow(CACHE, 'bootstrap').then(function (r) { return r || null; });
+  }
+
+  function setBootstrap(b) {
+    return putRow(CACHE, { k: 'bootstrap', shopName: b.shopName || '', employees: b.employees || [],
+                           today: b.today || [], serverTime: b.serverTime || null,
+                           fetchedAt: new Date().toISOString() });
+  }
+
+  // ------------------------------------------------------------------ PIN lockout
+  function getLocks() {
+    return getRow(SETTINGS, 'locks').then(function (r) { return (r && r.locks) || {}; });
+  }
+
+  function setLocks(locks) { return putRow(SETTINGS, { k: 'locks', locks: locks || {} }); }
+
+  // ------------------------------------------------------------------ sync state
+  function getSync() {
+    return getRow(SETTINGS, 'sync').then(function (r) {
+      return r || { lastSyncAt: null, lastBootstrapAt: null, lastError: null, serverTime: null };
+    });
+  }
+
+  function setSync(patch) {
+    return getSync().then(function (cur) {
+      var row = { k: 'sync', lastSyncAt: cur.lastSyncAt, lastBootstrapAt: cur.lastBootstrapAt,
+                  lastError: cur.lastError, serverTime: cur.serverTime };
+      Object.keys(patch || {}).forEach(function (k) { row[k] = patch[k]; });
+      return putRow(SETTINGS, row);
+    });
+  }
+
+  // ------------------------------------------------------------------ persistent storage
+  /** CLAUDE.md rule 8: ask once at start-up and remember the answer for the heartbeat. */
+  function requestPersist() {
+    if (!navigator.storage || !navigator.storage.persist) return Promise.resolve(false);
+    return navigator.storage.persist().then(function (granted) {
+      return putRow(SETTINGS, { k: 'persisted', value: !!granted }).then(function () { return !!granted; });
+    }).catch(function () { return false; });
+  }
+
+  function getPersisted() {
+    return getRow(SETTINGS, 'persisted').then(function (r) { return !!(r && r.value); });
+  }
+
+  return {
+    DB_NAME: DB_NAME, open: open,
+    addEvent: addEvent, addEvents: addEvents, allEvents: allEvents, deleteEvents: deleteEvents,
+    pendingInfo: pendingInfo,
+    getConn: getConn, setConn: setConn, clearConn: clearConn,
+    getBootstrap: getBootstrap, setBootstrap: setBootstrap,
+    getLocks: getLocks, setLocks: setLocks,
+    getSync: getSync, setSync: setSync,
+    requestPersist: requestPersist, getPersisted: getPersisted,
+  };
+})();
+
+if (typeof module !== 'undefined') module.exports = SMDb;

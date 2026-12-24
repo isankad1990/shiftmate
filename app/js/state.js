@@ -1,0 +1,290 @@
+/**
+ * ShiftMate — pure tablet state (no DOM, no network, no IndexedDB).
+ *
+ * Works on plain values only, so the same file runs in Chrome and in Node for the
+ * automated tests (same pattern as backend/Logic.gs). Time-zone work is injected:
+ * call SMState.setLocalParts(fn), where fn(date) returns
+ * { date: 'YYYY-MM-DD', dow: 1..7 (Mon=1), hh: 0..23, mm: 0..59 } in shop-local time.
+ * Without an injected fn it formats in Pacific/Auckland, exactly like the backend,
+ * so a mis-set tablet time zone cannot change which day a tap belongs to.
+ */
+'use strict';
+var SMState = (function () {
+  var ACTIONS = ['in', 'break_start', 'break_end', 'no_break', 'out'];
+  var DUP_MS = 2 * 60 * 1000;          // must stay equal to DUP_MS in backend/Logic.gs
+  var TZ = 'Pacific/Auckland';
+  var LABEL = { in: 'In', break_start: 'Break start', break_end: 'Break end', out: 'Out' };
+  var DOW_NAME = [null, 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+  var MONTHS = ['January', 'February', 'March', 'April', 'May', 'June',
+                'July', 'August', 'September', 'October', 'November', 'December'];
+  var DOW = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 };
+
+  // ------------------------------------------------------------------ shop-local time
+  var localParts = null;
+  function setLocalParts(fn) { localParts = fn; }
+
+  function makeLocalParts() {
+    var fmt = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit',
+      day: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'short', hourCycle: 'h23' });
+    return function (d) {
+      var p = {};
+      fmt.formatToParts(d).forEach(function (x) { p[x.type] = x.value; });
+      return { date: p.year + '-' + p.month + '-' + p.day, dow: DOW[p.weekday], hh: +p.hour, mm: +p.minute };
+    };
+  }
+  function parts(d) {
+    if (!localParts) localParts = makeLocalParts();
+    return localParts(d);
+  }
+  function day(d) { return parts(d).date; }
+
+  // ------------------------------------------------------------------ small helpers
+  function isDate(x) { return Object.prototype.toString.call(x) === '[object Date]' && !isNaN(x); }
+  function toDate(v) { return isDate(v) ? v : new Date(v); }
+
+  /** Sorted by time; ties (only possible after a manager edit) fall back to action order. */
+  function cmp(a, b) {
+    if (a.time - b.time) return a.time - b.time;
+    var ai = ACTIONS.indexOf(a.action), bi = ACTIONS.indexOf(b.action);
+    if (ai !== bi) return ai - bi;
+    return a.event_id < b.event_id ? -1 : a.event_id > b.event_id ? 1 : 0;
+  }
+
+  // ------------------------------------------------------------------ merge
+  /**
+   * The server's `today` (field `time`) plus the local outbox (field `tablet_time`),
+   * as one sorted list of { event_id, emp_id, action, time: Date }.
+   * The same event_id in both is kept once — the server's copy wins.
+   */
+  function merge(serverToday, outbox) {
+    var seen = {}, out = [];
+    var push = function (ev) {
+      if (!ev || !ev.event_id || seen[ev.event_id]) return;
+      if (ACTIONS.indexOf(ev.action) < 0) return;
+      var t = toDate(ev.time !== undefined && ev.time !== null ? ev.time : ev.tablet_time);
+      if (!isDate(t)) return;
+      seen[ev.event_id] = true;
+      out.push({ event_id: ev.event_id, emp_id: ev.emp_id, action: ev.action, time: t });
+    };
+    (serverToday || []).forEach(push);
+    (outbox || []).forEach(push);
+    return out.sort(cmp);
+  }
+
+  /**
+   * Keep only the events on `now`'s shop-local day. DISPLAY ONLY — an unsent event from
+   * an earlier day must still be sent, so sync.js always reads the whole outbox from db.js.
+   */
+  function todayOnly(events, now) {
+    var d = day(toDate(now));
+    return events.filter(function (ev) { return day(ev.time) === d; });
+  }
+
+  function forEmployee(events, empId) {
+    return events.filter(function (ev) { return ev.emp_id === empId; });
+  }
+
+  // ------------------------------------------------------------------ shifts
+  /**
+   * Mirror of SM.buildShifts in backend/Logic.gs, narrowed to one employee and to what
+   * the tablet needs (no manager edits or notes). The tablet and the weekly report must
+   * read the same taps the same way, including the 2-minute double-tap rule, so
+   * tests/state.test.js feeds identical events to both and asserts they agree.
+   * Keep the two in step: change one, change the other.
+   */
+  function shiftsOf(events) {
+    var evs = events.filter(function (ev) {
+      return ACTIONS.indexOf(ev.action) >= 0 && isDate(ev.time);
+    }).sort(cmp);
+
+    var shifts = [], cur = null, last = null;
+    var close = function () { if (cur) { shifts.push(cur); last = cur; } cur = null; };
+    var isRepeat = function (s, ev) { return !!(s && s[ev.action] && Math.abs(ev.time - s[ev.action].time) < DUP_MS); };
+    var open = function (ev) {
+      cur = { date: day(ev.time), emp_id: ev.emp_id, in: null, break_start: null, break_end: null,
+              out: null, noBreak: false, extra: [] };
+    };
+
+    evs.forEach(function (ev) {
+      if (cur && day(ev.time) !== cur.date) close();
+      if (isRepeat(cur, ev)) { cur.extra.push(ev); return; }
+      if (!cur && isRepeat(last, ev) && day(ev.time) === last.date) { last.extra.push(ev); return; }
+      if (ev.action === 'no_break' && cur && cur.noBreak) return;
+      // "no break" landing just after that shift's Out (same moment, or a late sync) belongs to it
+      if (ev.action === 'no_break' && !cur && last && day(ev.time) === last.date && last.out &&
+          Math.abs(ev.time - last.out.time) < DUP_MS) { last.noBreak = true; return; }
+      if (ev.action === 'in') { close(); open(ev); }
+      if (!cur) open(ev);
+      if (ev.action === 'no_break') { cur.noBreak = true; }
+      else if (cur[ev.action]) { cur.extra.push(ev); }
+      else { cur[ev.action] = ev; }
+      if (ev.action === 'out') close();
+    });
+    close();
+    return shifts;
+  }
+
+  /** The shift still running (the last one, if it has no Out), else null. */
+  function openShiftOf(shifts) {
+    var s = shifts[shifts.length - 1];
+    return s && !s.out ? s : null;
+  }
+
+  /** When the shift began: the In tap, or the earliest tap it has if In is missing. */
+  function shiftStart(s) {
+    if (s.in) return s.in.time;
+    var t = null;
+    ['break_start', 'break_end', 'out'].forEach(function (k) {
+      if (s[k] && (!t || s[k].time < t)) t = s[k].time;
+    });
+    return t;
+  }
+
+  // ------------------------------------------------------------------ next action
+  /**
+   * The main and secondary buttons for one employee, from that employee's events today.
+   * Decided from the open shift's actions, not just the last tap, so a double tap or a
+   * manager-deleted row cannot offer the wrong button (docs/API.md table).
+   */
+  function nextAction(events) {
+    var open = openShiftOf(shiftsOf(events));
+    if (!open) return { main: 'in', secondary: null };                       // nothing yet, or clocked out
+    if (open.break_start && !open.break_end) return { main: 'break_end', secondary: null };
+    if (open.break_end || open.noBreak) return { main: 'out', secondary: null };
+    return { main: 'break_start', secondary: 'no_break' };                   // clocked in, break not started
+  }
+
+  // ------------------------------------------------------------------ status
+  /** state is 'not_in', 'working', 'on_break' or 'finished'. */
+  function statusOf(events) {
+    var shifts = shiftsOf(events);
+    if (!shifts.length) return { state: 'not_in', since: null, inAt: null };
+    var s = shifts[shifts.length - 1];
+    var inAt = shiftStart(s);
+    if (s.out) return { state: 'finished', since: s.out.time, inAt: inAt };
+    if (s.break_start && !s.break_end) return { state: 'on_break', since: s.break_start.time, inAt: inAt };
+    return { state: 'working', since: inAt, inAt: inAt };
+  }
+
+  /** The Home tile status line, worded as in docs/design/S1Home.dc.html. */
+  function statusLine(st) {
+    if (st.state === 'working') return 'Working · in ' + fmtTime(st.inAt);
+    if (st.state === 'on_break') return 'On break · since ' + fmtTime(st.since);
+    if (st.state === 'finished') return 'Finished · out ' + fmtTime(st.since);
+    return 'Not in yet';
+  }
+
+  /** Minutes worked so far today, over every shift. A break in progress stops the clock. */
+  function workedMinutes(events, now) {
+    var n = toDate(now), total = 0;
+    shiftsOf(events).forEach(function (s) {
+      var start = shiftStart(s);
+      if (!start) return;
+      var end = s.out ? s.out.time : n;
+      if (end <= start) return;
+      var brk = 0;
+      if (s.break_start) {
+        var bEnd = s.break_end ? s.break_end.time : end;
+        brk = Math.max(0, Math.min(bEnd, end) - s.break_start.time);
+      }
+      total += Math.max(0, (end - start) - brk);
+    });
+    return Math.floor(total / 60000);
+  }
+
+  /** Counts behind "3 working now · 1 on break". */
+  function summary(employees, events) {
+    var working = 0, onBreak = 0;
+    (employees || []).forEach(function (e) {
+      var st = statusOf(forEmployee(events, e.id));
+      if (st.state === 'working') working++;
+      else if (st.state === 'on_break') onBreak++;
+    });
+    return { working: working, onBreak: onBreak };
+  }
+
+  function summaryLine(sum) {
+    var line = sum.working + ' working now';
+    if (sum.onBreak) line += ' · ' + sum.onBreak + ' on break';
+    return line;
+  }
+
+  /** The "Today" list on My day: the taps recorded so far, in order. */
+  function todayList(events) {
+    var rows = [];
+    shiftsOf(events).forEach(function (s) {
+      var noBreak = s.noBreak && !s.break_start && !s.break_end;
+      if (s.in) rows.push({ action: 'in', label: LABEL.in, time: s.in.time, text: fmtTime(s.in.time) });
+      if (noBreak) rows.push({ action: 'no_break', label: 'Break', time: null, text: 'No break' });
+      else {
+        if (s.break_start) rows.push({ action: 'break_start', label: LABEL.break_start, time: s.break_start.time, text: fmtTime(s.break_start.time) });
+        if (s.break_end) rows.push({ action: 'break_end', label: LABEL.break_end, time: s.break_end.time, text: fmtTime(s.break_end.time) });
+      }
+      if (s.out) rows.push({ action: 'out', label: LABEL.out, time: s.out.time, text: fmtTime(s.out.time) });
+    });
+    return rows;
+  }
+
+  // ------------------------------------------------------------------ building events
+  /** The wire shape a tap is saved and sent as (docs/API.md POST). */
+  function makeEvent(empId, action, time, uuid) {
+    return { event_id: uuid, emp_id: empId, action: action, tablet_time: toDate(time).toISOString() };
+  }
+
+  /** CLAUDE.md rule 5: no_break is stamped 1 ms before the matching out. */
+  function noBreakPair(empId, time, uuidNoBreak, uuidOut) {
+    var t = toDate(time).getTime();
+    return [makeEvent(empId, 'no_break', new Date(t - 1), uuidNoBreak),
+            makeEvent(empId, 'out', new Date(t), uuidOut)];
+  }
+
+  // ------------------------------------------------------------------ formatting
+  function two(n) { return (n < 10 ? '0' : '') + n; }
+
+  /** "7:58 am", in shop time. */
+  function fmtTime(d) {
+    if (!d) return '';
+    var p = parts(toDate(d));
+    var h = p.hh % 12;
+    return (h === 0 ? 12 : h) + ':' + two(p.mm) + ' ' + (p.hh < 12 ? 'am' : 'pm');
+  }
+
+  /** "4 h 21 m". */
+  function fmtDuration(min) {
+    var m = Math.max(0, Math.floor(min));
+    var h = Math.floor(m / 60);
+    return h ? h + ' h ' + (m % 60) + ' m' : m + ' m';
+  }
+
+  /** "Wednesday 9 December". */
+  function fmtDate(d) {
+    var p = parts(toDate(d));
+    var bits = p.date.split('-');
+    return DOW_NAME[p.dow] + ' ' + Number(bits[2]) + ' ' + MONTHS[Number(bits[1]) - 1];
+  }
+
+  /** Initials for the avatar tile: "Priya Shah" -> "PS". */
+  function initials(name) {
+    var words = String(name || '').trim().split(/\s+/).filter(String);
+    if (!words.length) return '?';
+    return (words[0][0] + (words.length > 1 ? words[words.length - 1][0] : '')).toUpperCase();
+  }
+
+  function firstName(name) {
+    return String(name || '').trim().split(/\s+/)[0] || '';
+  }
+
+  return {
+    ACTIONS: ACTIONS, DUP_MS: DUP_MS, LABEL: LABEL,
+    setLocalParts: setLocalParts, day: day,
+    merge: merge, todayOnly: todayOnly, forEmployee: forEmployee,
+    shiftsOf: shiftsOf, openShiftOf: openShiftOf, shiftStart: shiftStart,
+    nextAction: nextAction, statusOf: statusOf, statusLine: statusLine,
+    workedMinutes: workedMinutes, summary: summary, summaryLine: summaryLine, todayList: todayList,
+    makeEvent: makeEvent, noBreakPair: noBreakPair,
+    fmtTime: fmtTime, fmtDuration: fmtDuration, fmtDate: fmtDate,
+    initials: initials, firstName: firstName,
+  };
+})();
+
+if (typeof module !== 'undefined') module.exports = SMState;
