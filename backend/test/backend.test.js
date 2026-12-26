@@ -219,3 +219,58 @@ test('"no break" sorted after Out (same moment) still marks that shift as No bre
   assert.strictEqual(SM.shiftStatus(s[0]), 'No break');
   assert.strictEqual(SM.paidHours(s[0]), 3.5);
 });
+
+// ------------------------------------------------------------------ open shifts (bootstrap)
+// Logic.gs runs in its own vm realm, so compare plain strings, not its objects.
+const openKeys = (list) => [...list].map((s) => `${s.emp_id} ${s.date}`);
+
+test('open shifts: an earlier day with no Out is reported, today and finished days are not', () => {
+  const evs = [
+    ev('E1', 'in', 14, '08:00'),                                              // never clocked out
+    ev('E2', 'in', 14, '09:00'), ev('E2', 'out', 14, '17:00'),                // finished
+    ev('E3', 'in', 16, '08:00'),                                              // today: still working
+  ];
+  assert.deepStrictEqual(openKeys(SM.openShiftsBefore(evs, '2026-12-16', 14)), ['E1 2026-12-14']);
+});
+
+test('open shifts: a break left running counts, and the list is oldest first', () => {
+  const evs = [
+    ev('E2', 'in', 15, '09:00'), ev('E2', 'break_start', 15, '12:00'),
+    ev('E1', 'in', 14, '08:00'), ev('E1', 'no_break', 14, '13:00'),
+  ];
+  assert.deepStrictEqual(openKeys(SM.openShiftsBefore(evs, '2026-12-16', 14)),
+    ['E1 2026-12-14', 'E2 2026-12-15']);
+});
+
+test('open shifts: an Out the manager added in the Sheet takes the shift off the list', () => {
+  const evs = [ev('E1', 'in', 14, '08:00'), ev('E1', 'break_start', 14, '12:00'), ev('E1', 'break_end', 14, '12:30')];
+  assert.deepStrictEqual(openKeys(SM.openShiftsBefore(evs, '2026-12-16', 14)), ['E1 2026-12-14']);
+  const fixed = evs.concat([ev('E1', 'out', 14, '16:30', { edited: true, original: '(added by manager)' })]);
+  assert.deepStrictEqual(openKeys(SM.openShiftsBefore(fixed, '2026-12-16', 14)), []);
+  // and the shift the report builds from the same events is now a complete one
+  assert.strictEqual(SM.shiftStatus(SM.buildShifts(fixed)[0]), 'Edited by manager');
+});
+
+test('open shifts: only the last 14 shop days are looked at', () => {
+  const edge = [ev('E1', 'in', 2, '08:00')];                                  // exactly 14 days before
+  const older = [ev('E2', 'in', 1, '08:00')];                                 // 15 days before
+  assert.deepStrictEqual(openKeys(SM.openShiftsBefore(edge, '2026-12-16', 14)), ['E1 2026-12-02']);
+  assert.deepStrictEqual(openKeys(SM.openShiftsBefore(older, '2026-12-16', 14)), []);
+});
+
+test('open shifts: every one of them is a shift the weekly report calls incomplete', () => {
+  const evs = [
+    ev('E1', 'in', 14, '08:00'),
+    ev('E2', 'in', 14, '09:00'), ev('E2', 'no_break', 14, '17:00'), ev('E2', 'out', 14, '17:00'),
+    ev('E3', 'in', 15, '08:30'), ev('E3', 'break_start', 15, '12:00'),
+  ];
+  const open = SM.openShiftsBefore(evs, '2026-12-16', 14);
+  const byKey = {};
+  SM.buildShifts(evs).forEach(function (s) { byKey[s.emp_id + '|' + s.date] = SM.shiftStatus(s); });
+  assert.deepStrictEqual(openKeys(open), ['E1 2026-12-14', 'E3 2026-12-15']);
+  // the report must agree that each of them needs checking, and leave the finished one alone
+  open.forEach(function (s) {
+    assert.strictEqual(byKey[s.emp_id + '|' + s.date], 'Incomplete – No entry', s.emp_id);
+  });
+  assert.strictEqual(byKey['E2|2026-12-14'], 'No break');
+});

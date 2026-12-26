@@ -16,6 +16,8 @@ test.beforeEach(async ({ context }) => {
   server.state.sheet.length = 0;
   server.state.today = h.seededToday();
   server.state.employees = h.STAFF.slice();
+  server.state.failNext = false;
+  server.state.omitOpenShifts = false;
   await context.setOffline(false);
 });
 
@@ -127,6 +129,10 @@ test('with no manager in the Sheet, the pairing key is the way in', async ({ pag
 });
 
 // ------------------------------------------------------------------ the panel
+/** Let bootstrap through but drop every POST: taps stay in the outbox, as if offline. */
+const blockPosts = (page) => page.route('**/exec', (route) =>
+  (route.request().method() === 'POST' ? route.abort() : route.continue()));
+
 async function openPanel(page) {
   await page.click('#btn-manager');
   await page.click('#use-pairing-key');
@@ -251,6 +257,7 @@ test('a shift from an earlier day with no Out is listed for the manager', async 
   await h.connect(page, server);
 
   // yesterday's clock-in never reached the Sheet and was never followed by an Out
+  await blockPosts(page);
   await h.seedOutbox(page, [{
     event_id: 'left-open-1', emp_id: 'E005', action: 'in',
     tablet_time: new Date(Date.now() - 30 * 60 * 60 * 1000).toISOString(),
@@ -266,6 +273,8 @@ test('a shift from an earlier day with no Out is listed for the manager', async 
   await expect(page.locator('#manager-open-shifts')).toContainText('never clocked out');
   await expect(page.locator('#manager-open-shifts')).toContainText('Mele Tupou');
   await expect(page.locator('#manager-open-shifts')).toContainText('Google Sheet');
+  // the Sheet answered with its own list, so the notice no longer says where it came from
+  await expect(page.locator('#manager-open-shifts')).not.toContainText('this tablet');
   await h.shot(page, '16-manager-open-shift');
 });
 
@@ -274,6 +283,84 @@ test('nobody left open means no notice', async ({ page }) => {
   await openPanel(page);
   await expect(page.locator('#manager-open-shifts')).toBeHidden();
 });
+
+test('an open shift this tablet never saw is listed from the Sheet', async ({ page }) => {
+  // Priya clocked in two days ago on another tablet and never clocked out: only the
+  // Sheet knows, and bootstrap is the only way this tablet can hear about it
+  const day = h.nzDayKey(2);
+  server.state.sheet.push(h.sheetRow('E003', 'in', day, '08:30'));
+  await h.connect(page, server);
+
+  await openPanel(page);
+  await expect(page.locator('#manager-open-shifts')).toBeVisible();
+  await expect(page.locator('#manager-open-shifts')).toContainText('Priya Shah');
+  await expect(page.locator('#manager-open-shifts')).toContainText(h.shopDayLabel(day));
+  await expect(page.locator('#manager-open-shifts')).not.toContainText('this tablet');
+  // that older day stays off the staff screens
+  await expect(page.locator('.staff-tile[data-emp="E003"] .chip')).toHaveText('Not in yet');
+  await h.shot(page, '18-manager-open-shift-from-sheet');
+});
+
+test('the Sheet and this tablet naming the same shift list it once', async ({ page }) => {
+  const day = h.nzDayKey(1);
+  const row = h.sheetRow('E003', 'in', day, '08:30');
+  server.state.sheet.push(row);
+  await h.connect(page, server);
+  // the same tap is still in this tablet's outbox as well (a sync that never completed)
+  await h.seedOutbox(page, [{ event_id: row.event_id, emp_id: 'E003', action: 'in',
+                              tablet_time: row.tablet_time }]);
+  await page.reload();
+  await page.waitForSelector('#screen-home:not([hidden])');
+
+  await openPanel(page);
+  await expect(page.locator('#manager-open-shifts li')).toHaveCount(1);
+});
+
+test('a time the manager adds in the Sheet takes the notice away', async ({ page }) => {
+  const day = h.nzDayKey(2);
+  server.state.sheet.push(h.sheetRow('E003', 'in', day, '08:30'));
+  await h.connect(page, server);
+  await openPanel(page);
+  await expect(page.locator('#manager-open-shifts')).toBeVisible();
+
+  // the manager types the missing Out on the Time log tab, then taps Refresh staff list
+  server.state.sheet.push(h.sheetRow('E003', 'out', day, '16:30'));
+  await page.click('#manager-refresh');
+  await expect(page.locator('#manager-result')).toContainText('Staff list updated');
+  await expect(page.locator('#manager-open-shifts')).toBeHidden();
+});
+
+test('an Out still waiting in the outbox answers the Sheet, with no notice', async ({ page }) => {
+  const day = h.nzDayKey(1);
+  server.state.sheet.push(h.sheetRow('E003', 'in', day, '08:30'));
+  await h.connect(page, server);
+  // the Out was tapped but has not reached the Sheet yet: nothing for a manager to fix
+  await blockPosts(page);
+  await h.seedOutbox(page, [{ event_id: 'late-out', emp_id: 'E003', action: 'out',
+                              tablet_time: h.nzAt(day, '16:30') }]);
+  await page.reload();
+  await page.waitForSelector('#screen-home:not([hidden])');
+
+  await openPanel(page);
+  await expect(page.locator('#manager-open-shifts')).toBeHidden();
+});
+
+test('a web app deployed before M5 still gets the notice, and is told where it came from',
+  async ({ page }) => {
+    server.state.omitOpenShifts = true;
+    await h.connect(page, server);
+    await blockPosts(page);
+    await h.seedOutbox(page, [{
+      event_id: 'left-open-old', emp_id: 'E005', action: 'in',
+      tablet_time: h.nzAt(h.nzDayKey(1), '09:00'),
+    }]);
+    await page.reload();
+    await page.waitForSelector('#screen-home:not([hidden])');
+
+    await openPanel(page);
+    await expect(page.locator('#manager-open-shifts')).toContainText('Mele Tupou');
+    await expect(page.locator('#manager-open-shifts')).toContainText('this tablet');
+  });
 
 // ------------------------------------------------------------------ change connection
 test('changing the connection with nothing waiting goes straight to setup', async ({ page }) => {

@@ -54,6 +54,11 @@ to being overruled.
 - **Confirmed taps are copied into the cached `today` before leaving the outbox**
   (`db.js addToToday`). Found by an end-to-end test: without it a tap vanished from the screens
   the moment it synced, because the cached bootstrap could be ten minutes old.
+- **`db.js setSync()` reads and writes the sync row in one IndexedDB transaction.** *(M5a.)* It used to
+  read in one transaction and write in the next, and start-up fires two patches milliseconds apart —
+  the heartbeat's `lastSyncAt` and the first bootstrap's `lastBootstrapAt`. Whichever landed first was
+  silently dropped, so the Manager panel could say "Not synced yet" for five minutes after a restart.
+  Found as a flaky end-to-end test, not by reading the code.
 - **A bootstrap reply keeps any tap confirmed after its request went out** (`db.js setBootstrap`).
   Proved by `tests/e2e/race.spec.js`: the server builds its list when the request arrives, so a
   reply in flight is already stale and would otherwise erase a tap. A tap confirmed *before* the
@@ -96,15 +101,26 @@ to being overruled.
 - **Clock drift is measured against the middle of the bootstrap request**, not its reply, so a
   slow answer is not mistaken for a wrong clock. Over 2 minutes is worth a warning because a wrong
   tablet clock silently writes wrong times and nothing else would catch it.
-- **The "never clocked out" notice is built from what the tablet currently holds** — its cached
-  day plus anything still waiting to send. *(judgement call)* `bootstrap` only ever returns today,
-  so the tablet cannot see an older open shift the server already has; the notice therefore catches
-  the stuck-outbox case reliably and the rest only while the data is still cached. Making it
-  complete needs the backend to report open shifts, which would be an API change.
-- **That notice says "From this tablet's records", until the backend reports open shifts.**
-  *(Isanka, M4.)* An empty notice would otherwise read as "nobody is stuck", which it cannot
-  promise. Naming where the list comes from is honest and costs one short sentence. M5 adds the
-  backend side; the words come out again when the list is actually complete.
+- **The "never clocked out" notice is the Sheet's list plus the tablet's own.** *(Isanka, M5a.)*
+  `bootstrap` now returns `openShifts` — every shift with no Out in the 14 shop days before today —
+  so the notice is complete even for a day this tablet never saw or has long since dropped from its
+  cache. The tablet still adds what it holds itself, which is the one thing the Sheet cannot know:
+  a tap stuck in the outbox. Same shift from both sides is listed once.
+- **Fourteen days, not the whole Time log.** *(judgement call)* Two weekly reports' worth, so
+  anything still worth fixing is in it, and the list cannot grow without end on a Sheet that has
+  been running for a year. Old mistakes nobody fixed are not news on a shop counter.
+- **A shift the tablet can see is finished is dropped from the Sheet's list.** The server answered
+  before the manager's correction, or before an Out still sitting in the outbox arrives; in both
+  cases there is nothing for a manager to do. Only the server's entries are dropped that way — the
+  tablet's own reading is what decided they are closed, so dropping its own would be circular.
+- **`openShifts` is cached as `null`, not `[]`, when a reply does not have the field.** An empty
+  list is a real answer ("the Sheet says nobody is stuck") and takes the "from this tablet's
+  records" sentence off the notice; a missing field means the web app has not been redeployed yet,
+  and then the tablet is back to its own records and says so. `tests/e2e/manager.spec.js` covers
+  both, because a tablet in a shop will meet the old deployment during an upgrade.
+- **That notice said "From this tablet's records" until the backend reported open shifts.**
+  *(Isanka, M4; the words came out in M5a as planned.)* An empty notice would otherwise have read
+  as "nobody is stuck", which it could not promise.
 - **`toDate(null)` is not 1 January 1970.** A missing timestamp now reads as an invalid date, so
   "how long ago" and the drift check cannot silently report 56 years.
 
@@ -185,3 +201,7 @@ to being overruled.
 - **The fake Apps Script copies the 302 to a second origin and the CORS header on that second hop
   only.** That is what forces the tablet to send a request simple enough to need no preflight; a
   simpler fake would let a broken app pass.
+- **The fake Apps Script runs the real `backend/Logic.gs` for `today` and `openShifts`.** *(M5a.)*
+  A second hand-written guess at the shift rules in the fake would be a test that agrees with
+  itself; loading the backend file is three lines and means the end-to-end tests see the same list
+  the Sheet would send.

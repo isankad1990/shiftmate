@@ -6,8 +6,8 @@
  *             call (CLAUDE.md rule 1) and deleted only once the server lists the id
  *             in `accepted` (rule 2).
  *   cache     the last bootstrap: employees (with pinHash), today's server-side taps,
- *             shop name. This is what makes PIN checks and "who is working" work with
- *             no Wi-Fi (rule 6).
+ *             the shop name, and the shifts the Sheet holds with no Out. This is what
+ *             makes PIN checks and "who is working" work with no Wi-Fi (rule 6).
  *   settings  connection (url, pairing key, device name), the PIN lockout counters,
  *             whether storage is persisted, and the last sync/bootstrap results.
  *
@@ -166,6 +166,10 @@ var SMDb = (function () {
       });
       return putRow(CACHE, { k: 'bootstrap', shopName: b.shopName || '', employees: b.employees || [],
                              today: today, serverTime: b.serverTime || null,
+                             // null, not [], when the reply has no openShifts at all: an empty
+                             // list means "the Sheet says nobody is stuck", and the manager
+                             // screen words the notice differently when it knows that
+                             openShifts: Array.isArray(b.openShifts) ? b.openShifts : null,
                              fetchedAt: new Date().toISOString() });
     });
   }
@@ -178,21 +182,34 @@ var SMDb = (function () {
   function setLocks(locks) { return putRow(SETTINGS, { k: 'locks', locks: locks || {} }); }
 
   // ------------------------------------------------------------------ sync state
-  function getSync() {
-    return getRow(SETTINGS, 'sync').then(function (r) {
-      return r || { lastSyncAt: null, lastBootstrapAt: null, lastError: null,
-                    serverTime: null, driftMs: null };
-    });
+  function emptySync() {
+    return { lastSyncAt: null, lastBootstrapAt: null, lastError: null,
+             serverTime: null, driftMs: null };
   }
 
-  /** Merge into the stored row — every field already there is carried over. */
+  function getSync() {
+    return getRow(SETTINGS, 'sync').then(function (r) { return r || emptySync(); });
+  }
+
+  /**
+   * Merge into the stored row — every field already there is carried over.
+   *
+   * Read and write inside ONE transaction. The start-up heartbeat and the first bootstrap
+   * each patch this row within milliseconds of each other, and a read in one transaction
+   * followed by a write in another loses whichever of them landed first: the manager panel
+   * then said "Not synced yet" until the next heartbeat five minutes later. IndexedDB runs
+   * readwrite transactions on the same store one after another, so this cannot interleave.
+   */
   function setSync(patch) {
-    return getSync().then(function (cur) {
-      var row = {};
-      Object.keys(cur).forEach(function (k) { row[k] = cur[k]; });
-      Object.keys(patch || {}).forEach(function (k) { row[k] = patch[k]; });
-      row.k = 'sync';
-      return putRow(SETTINGS, row);
+    return tx(SETTINGS, 'readwrite', function (s) {
+      var req = s.get('sync');
+      req.onsuccess = function () {
+        var row = req.result || emptySync();
+        Object.keys(patch || {}).forEach(function (k) { row[k] = patch[k]; });
+        row.k = 'sync';
+        s.put(row);
+      };
+      return null;
     });
   }
 

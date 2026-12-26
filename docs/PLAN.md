@@ -31,9 +31,20 @@ Work one milestone at a time. At the end of each: run the tests, summarise what 
   `bootstrap` too).
 
 ## M5 — Real backend + emulator
-- Deploy to Netlify, connect to Isanka's test Sheet "ShiftMate", run on the Android emulator (Pixel Tablet, API 36):
-  install, first setup, shifts for 2 test employees, airplane-mode test, check Time log + a TEST report.
-- Turn off the Netlify site toolbar.
+
+### M5a — code (done)
+- `bootstrap` also returns `openShifts`: shifts with no Out in the 14 shop days before today, built with
+  `SM.buildShifts` so the tablet and the weekly report agree, and so a time a manager fixes closes the shift.
+- The manager's "never clocked out" notice uses that list plus the tablet's own records, deduplicated, and
+  drops the "From this tablet's records" sentence once the Sheet has answered with a list.
+- `docs/DEPLOY.md` written; `APP_VERSION` bumped to `1.0.0-rc1`.
+- **Done when:** backend + app unit tests and the Playwright suite pass (they do).
+
+### M5b — the real deployment (Isanka, by hand)
+- Follow `docs/DEPLOY.md`: paste the backend, *Manage deployments › Edit › New version*, check `bootstrap`
+  in a browser, drag `app/` onto the existing Netlify site, check `_headers`, turn off the Netlify toolbar.
+- Then the emulator (Pixel Tablet, API 36): install, first setup, shifts for 2 test employees, airplane-mode
+  test, check the Time log, the open-shift notice, and a TEST report.
 
 ## M6 — Hand-over prep
 - Real Galaxy Tab A11+: battery protection Maximum, app pinning, screen timeout, landscape lock.

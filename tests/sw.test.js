@@ -85,8 +85,8 @@ test('sw.js hard-codes no version of its own', () => {
     `sw.js contains a version literal (${literals.join(', ')}) — it must use APP_VERSION`);
 });
 
-test('APP_VERSION is three numbers', () => {
-  assert.match(load('app/js/version.js').APP_VERSION, /^\d+\.\d+\.\d+$/);
+test('APP_VERSION is three numbers, with an optional -rc suffix before a release', () => {
+  assert.match(load('app/js/version.js').APP_VERSION, /^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/);
 });
 
 // ------------------------------------------------------------------ never from a stale cache

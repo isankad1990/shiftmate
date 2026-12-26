@@ -36,7 +36,8 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
    (WebCrypto) with `pinHash` from bootstrap. 3 wrong tries → that employee's sign-in locked for 1 minute.
 8. **Heartbeat:** every 5 min (and with every sync) send `status {pending, oldest, persisted, version}`.
    Call `navigator.storage.persist()` at start-up and report the result.
-9. Bump `CACHE_VERSION` in `sw.js` on every release so tablets pick up the new version.
+9. Bump `APP_VERSION` in `app/js/version.js` on every release so tablets pick up the new version.
+   `sw.js` imports that file and builds `CACHE_VERSION` from it, so nothing else is edited by hand.
 10. Staff UI is simple and large: touch targets ≥ 64 px, no sync logs or debug info on staff screens.
 
 ## Backend rules
@@ -46,11 +47,14 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
 - Do not change the API (`docs/API.md`) without updating both sides and the tests.
 
 ## Commands
-- Backend logic tests: `node --test backend/test/*.test.js`  (20 tests, all must pass)
+- Backend logic tests: `node --test backend/test/*.test.js`  (25 tests, all must pass)
+- App unit tests: `node --test tests/*.test.js`  (88 tests)
 - Report formula check (optional, needs LibreOffice recalc script): `RECALC_PY=/path/recalc.py python3 backend/test/validate_report_xlsx.py`
-- App tests: Playwright end-to-end against a fake Apps Script — start from `poc/test/test_offline_poc.py`
-  (it mimics Apps Script's 302 redirect + CORS header). Put new tests in `tests/`.
+- App end-to-end tests: `npx playwright test` (Chromium, one worker) against the fake Apps Script in
+  `tests/e2e/fake-apps-script.js`, which mimics Apps Script's 302 redirect + CORS header and runs the real
+  `backend/Logic.gs`. Put new tests in `tests/`.
 - Local run: `python3 -m http.server 8800 -d app` and open http://localhost:8800 (localhost is a secure context).
+- Deploying by hand (Apps Script new version, Netlify drag-and-drop, emulator checks): `docs/DEPLOY.md`.
 
 ## Working with Isanka (the developer)
 - Work **one milestone at a time** from `docs/PLAN.md`. Stop after each milestone, show what changed and the
@@ -60,7 +64,9 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
 - Verify any claim about browser/Android/Apps Script behaviour (docs or a test) before relying on it.
 - Ask before adding dependencies, a framework or a build step.
 
-## Status (24 Dec 2026)
+## Status (27 Dec 2026)
 - Backend built and verified in real Google: TEST report emailed + saved to Drive with correct totals.
 - POC verified: offline save → sync with no duplicates on desktop Chrome and the Android emulator (Pixel Tablet, API 36).
-- Next: build the staff app (`docs/PLAN.md`, milestone M1).
+- M1–M4 done and pushed: data layer, screens, manager + setup, offline/PWA.
+- M5a done (code only): `bootstrap` returns `openShifts`, the manager notice uses it, `docs/DEPLOY.md` written,
+  APP_VERSION 1.0.0-rc1. Next: Isanka deploys by hand (`docs/DEPLOY.md`), then M5b — the emulator run.

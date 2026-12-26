@@ -94,6 +94,26 @@ var SM = (function () {
     return shifts;
   }
 
+  /**
+   * Shifts with no Out on the shop days just before `today` ('YYYY-MM-DD'), as
+   * [{ emp_id, date }] oldest first — what `bootstrap` tells the tablet so the manager
+   * screen can name anyone who forgot to clock out (docs/API.md).
+   *
+   * Built with buildShifts, so it reads the Time log exactly as the weekly report does:
+   * a time a manager adds or corrects in the Sheet closes the shift and it drops off this
+   * list by itself. Today is left out — someone still working has not forgotten anything.
+   */
+  function openShiftsBefore(events, today, days) {
+    var from = addDays(today, -(days || 14));
+    var inWindow = (events || []).filter(function (ev) {
+      if (!isDate(ev.time)) return false;
+      var d = day(ev.time);
+      return d >= from && d < today;
+    });
+    return buildShifts(inWindow).filter(function (s) { return !s.out; })
+      .map(function (s) { return { emp_id: s.emp_id, date: s.date }; });
+  }
+
   /** The four time cells of a shift: a Date, or 'No entry' / 'No break'. */
   function shiftCells(s) {
     var t = function (k) { return s[k] ? s[k].time : NE; };
@@ -152,7 +172,8 @@ var SM = (function () {
   return {
     isDate: isDate, NE: NE, NB: NB, ACTIONS: ACTIONS, FIELD: FIELD,
     setLocalParts: setLocalParts, addDays: addDays, weekKeyOf: weekKeyOf, weekDays: weekDays,
-    cutoffPassed: cutoffPassed, buildShifts: buildShifts, shiftCells: shiftCells,
+    cutoffPassed: cutoffPassed, buildShifts: buildShifts, openShiftsBefore: openShiftsBefore,
+    shiftCells: shiftCells,
     shiftStatus: shiftStatus, paidHours: paidHours, pinHash: pinHash,
     weeksDue: weeksDue, updateDue: updateDue,
   };

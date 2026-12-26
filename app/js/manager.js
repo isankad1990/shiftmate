@@ -186,20 +186,24 @@ var SMManager = (function () {
       drift.hidden = true;
     }
 
-    // shifts from an earlier day that were never clocked out
-    var openShifts = SMState.openShiftsBefore(data.allEvents, now);
+    // shifts from an earlier day that were never clocked out: what the Sheet reports
+    // (the last fortnight, complete) plus anything this tablet can still see is open
+    var openShifts = SMState.mergeOpenShifts(data.serverOpenShifts, data.allEvents, now);
     var notice = $('manager-open-shifts');
     if (openShifts.length) {
       notice.hidden = false;
       var items = openShifts.map(function (s) {
         var emp = SMUi.employee(s.emp_id);
-        return '<li>' + ((emp && emp.name) || s.emp_id) + ' — ' + SMState.fmtDayKey(s.date) + '</li>';
+        return '<li>' + escapeHtml((emp && emp.name) || s.emp_id) + ' — ' +
+          escapeHtml(SMState.fmtDayKey(s.date)) + '</li>';
       }).join('');
-      // "From this tablet's records": bootstrap only ever returns today, so this list is
-      // what THIS tablet still holds — reliable for a stuck outbox, incomplete for the
-      // rest. Saying so stops it reading as the whole picture (docs/DECISIONS.md).
-      notice.innerHTML = '<strong>Someone never clocked out.</strong> From this tablet’s ' +
-        'records. Fix it in the ShiftMate Google Sheet, on the Time log tab.<ul>' + items + '</ul>';
+      // Without openShifts from the Sheet this list is only what THIS tablet still holds,
+      // so it says where it came from rather than reading as the whole picture. Once the
+      // Sheet reports open shifts the list IS complete and the sentence comes out
+      // (docs/DECISIONS.md).
+      var source = data.serverOpenShifts ? '' : ' From this tablet’s records.';
+      notice.innerHTML = '<strong>Someone never clocked out.</strong>' + source +
+        ' Fix it in the ShiftMate Google Sheet, on the Time log tab.<ul>' + items + '</ul>';
     } else {
       notice.hidden = true;
     }

@@ -242,23 +242,63 @@ var SMState = (function () {
     return typeof drift === 'number' && isFinite(drift) && Math.abs(drift) > DRIFT_MS;
   }
 
+  /** Every shift from a day before `now` that the tablet's own taps describe. */
+  function earlierShifts(events, now) {
+    var today = day(toDate(now));
+    var byEmp = {}, out = [];
+    (events || []).forEach(function (ev) { (byEmp[ev.emp_id] = byEmp[ev.emp_id] || []).push(ev); });
+    Object.keys(byEmp).forEach(function (empId) {
+      shiftsOf(byEmp[empId]).forEach(function (s) {
+        if (s.date < today) out.push({ emp_id: empId, date: s.date, open: !s.out });
+      });
+    });
+    return out;
+  }
+
+  function byDayThenEmp(a, b) {
+    return a.date < b.date ? -1 : a.date > b.date ? 1 : (a.emp_id < b.emp_id ? -1 : 1);
+  }
+
   /**
    * Employees whose shift on an earlier day was never clocked out, from the taps the
    * tablet holds right now (its cached day plus anything still waiting to be sent).
    * Shown to the manager only — the staff screens hide earlier days so nobody is stuck.
    */
   function openShiftsBefore(events, now) {
-    var today = day(toDate(now));
-    var byEmp = {}, out = [];
-    events.forEach(function (ev) { (byEmp[ev.emp_id] = byEmp[ev.emp_id] || []).push(ev); });
-    Object.keys(byEmp).forEach(function (empId) {
-      shiftsOf(byEmp[empId]).forEach(function (s) {
-        if (s.date < today && !s.out) out.push({ emp_id: empId, date: s.date });
-      });
+    return earlierShifts(events, now).filter(function (s) { return s.open; })
+      .map(function (s) { return { emp_id: s.emp_id, date: s.date }; })
+      .sort(byDayThenEmp);
+  }
+
+  /**
+   * The manager's "never clocked out" list: `bootstrap`'s openShifts — the server's own
+   * reading of the last fortnight, which is the complete picture — plus anything this
+   * tablet can still see is open, which covers taps that have not reached the Sheet yet.
+   * Same shift from both sides is listed once.
+   *
+   * A shift the tablet knows is finished is dropped from the server's list: the server
+   * answered before a manager's correction, or before the Out still sitting in the outbox
+   * arrives. Only the server's entries are dropped that way — the tablet's own reading is
+   * what decided they are closed.
+   */
+  function mergeOpenShifts(serverOpen, events, now) {
+    var earlier = earlierShifts(events, now);
+    var closed = {};
+    earlier.forEach(function (s) { if (!s.open) closed[s.emp_id + '|' + s.date] = true; });
+
+    var list = (serverOpen || []).filter(function (s) {
+      return s && s.emp_id && s.date && !closed[s.emp_id + '|' + s.date];
+    }).map(function (s) { return { emp_id: String(s.emp_id), date: String(s.date) }; });
+    earlier.forEach(function (s) { if (s.open) list.push({ emp_id: s.emp_id, date: s.date }); });
+
+    var seen = {}, out = [];
+    list.forEach(function (s) {
+      var k = s.emp_id + '|' + s.date;
+      if (seen[k]) return;
+      seen[k] = true;
+      out.push(s);
     });
-    return out.sort(function (a, b) {
-      return a.date < b.date ? -1 : a.date > b.date ? 1 : (a.emp_id < b.emp_id ? -1 : 1);
-    });
+    return out.sort(byDayThenEmp);
   }
 
   /** "Wednesday 23 December" from a 'YYYY-MM-DD' shop day, with no time-zone guessing. */
@@ -414,7 +454,8 @@ var SMState = (function () {
     todaySteps: todaySteps, mainButton: mainButton, confirmText: confirmText,
     makeEvent: makeEvent, noBreakPair: noBreakPair,
     looksLikeWebAppUrl: looksLikeWebAppUrl, looksLikePairingKey: looksLikePairingKey,
-    clockDrift: clockDrift, driftIsBad: driftIsBad, openShiftsBefore: openShiftsBefore,
+    clockDrift: clockDrift, driftIsBad: driftIsBad,
+    openShiftsBefore: openShiftsBefore, mergeOpenShifts: mergeOpenShifts,
     fmtTime: fmtTime, fmtDuration: fmtDuration, fmtDate: fmtDate, fmtDayKey: fmtDayKey, fmtAgo: fmtAgo,
     initials: initials, firstName: firstName,
   };

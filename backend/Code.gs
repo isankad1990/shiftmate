@@ -10,7 +10,7 @@
  *   Tablet status  last heartbeat from each tablet
  *
  * Web app (Deploy › Web app, Execute as: Me, Who has access: Anyone):
- *   GET  ?key=…&op=bootstrap   employees (PINs hashed), shop name, today's taps
+ *   GET  ?key=…&op=bootstrap   employees (PINs hashed), shop name, today's taps, open shifts
  *   POST {key, device, events[], status{}}   store taps (deduplicated) + heartbeat
  *
  * Timer (installed by setup): tick() every 15 min sends the weekly report after Sunday 10 pm,
@@ -20,6 +20,7 @@ var TZ = 'Pacific/Auckland';
 var SEND_HOUR = 22;          // Sunday 10 pm
 var UPDATE_HOUR = 7;         // updated report: next morning from 7 am
 var ALERT_HOURS = [7, 19];   // only send tablet-offline alerts between 7 am and 7 pm
+var OPEN_SHIFT_DAYS = 14;    // bootstrap: how far back to look for shifts with no Out
 var T = { emp: 'Employees', log: 'Time log', set: 'Settings', rep: 'Reports', aud: 'Audit', tab: 'Tablet status' };
 var LOG_HEAD = ['event_id', 'Employee ID', 'Employee', 'Action', 'Time', 'Received', 'Device',
                 'Edited by', 'Edited at', 'Original value', 'Note'];
@@ -167,7 +168,8 @@ function doGet(e) {
   var key = PropertiesService.getScriptProperties().getProperty('PAIRING_KEY');
   if (p.op === 'bootstrap') {
     var today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
-    var todays = readLog_().filter(function (ev) { return ev.time && Utilities.formatDate(ev.time, TZ, 'yyyy-MM-dd') === today; })
+    var log = readLog_();
+    var todays = log.filter(function (ev) { return ev.time && Utilities.formatDate(ev.time, TZ, 'yyyy-MM-dd') === today; })
       .map(function (ev) { return { event_id: ev.event_id, emp_id: ev.emp_id, action: ev.action, time: ev.time.toISOString() }; });
     return json_({
       ok: true, serverTime: new Date().toISOString(), shopName: settings_().shopName,
@@ -175,6 +177,10 @@ function doGet(e) {
         return { id: x.id, name: x.name, manager: x.manager, pinHash: SM.pinHash(sha256Bytes_, key, x.id, x.pin) };
       }),
       today: todays,
+      // anyone who forgot to clock out on an earlier day: the tablet cannot work this out
+      // for itself (it only ever caches today), and a time a manager fixes in the Sheet
+      // closes the shift and takes it off this list
+      openShifts: SM.openShiftsBefore(log, today, OPEN_SHIFT_DAYS),
     });
   }
   return json_({ ok: true, serverTime: new Date().toISOString() });

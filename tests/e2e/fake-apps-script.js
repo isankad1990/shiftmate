@@ -12,7 +12,33 @@
  */
 'use strict';
 const crypto = require('crypto');
+const fs = require('fs');
 const http = require('http');
+const path = require('path');
+const vm = require('vm');
+
+/**
+ * The real doGet builds `today` and `openShifts` with backend/Logic.gs, so this fake runs
+ * that same file (loaded the way backend/test does) rather than a second guess at the rules.
+ */
+function loadLogic() {
+  const ctx = { module: { exports: {} } };
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', '..', 'backend', 'Logic.gs'), 'utf8'), ctx);
+  const SM = ctx.module.exports;
+  const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'Pacific/Auckland', year: 'numeric',
+    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'short', hourCycle: 'h23' });
+  const DOW = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 };
+  SM.setLocalParts((d) => {
+    const p = Object.fromEntries(fmt.formatToParts(d).map((x) => [x.type, x.value]));
+    return { date: `${p.year}-${p.month}-${p.day}`, dow: DOW[p.weekday], hh: +p.hour, mm: +p.minute };
+  });
+  return SM;
+}
+const SM = loadLogic();
+const OPEN_SHIFT_DAYS = 14;
+const shopDay = (at) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Pacific/Auckland',
+  year: 'numeric', month: '2-digit', day: '2-digit' }).format(at);
 
 const sha256hex = (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
 
@@ -29,7 +55,10 @@ function pinHashFor(key, empId, pin) {
  * state.posts   how many POSTs arrived
  * state.loseNextReply  write the row but drop the reply, to test a re-send
  * state.failNext       answer the next POST with ok:false
- * state.today   rows the next bootstrap should report as already on the server
+ * state.omitOpenShifts  leave openShifts out, like a web app deployed before M5
+ * state.today   rows the next bootstrap should report as already on the server. Rows from
+ *               an earlier day belong in state.sheet instead: like the real doGet, this
+ *               fake reports only today in `today`, and reads the whole log for openShifts.
  */
 function start(options) {
   const opts = Object.assign({ execPort: 8801, echoPort: 8802, key: '12345678',
@@ -42,6 +71,7 @@ function start(options) {
     loseNextReply: false,
     failNext: false,
     holdBootstrap: false,
+    omitOpenShifts: false,      // answer like a deployment that predates openShifts
     held: [],
     today: [],
     employees: opts.employees.slice(),
@@ -82,6 +112,11 @@ function start(options) {
         state.bootstraps++;
         // the real doGet reads the Time log as it stands when the request arrives, so the
         // answer is built now even if it is held back
+        const today = shopDay(new Date());
+        const log = state.today.concat(state.sheet).map((r) => ({
+          event_id: r.event_id, emp_id: r.emp_id, action: r.action,
+          time: new Date(r.time || r.tablet_time),
+        }));
         const payload = {
           ok: true,
           serverTime: new Date().toISOString(),
@@ -89,10 +124,13 @@ function start(options) {
           employees: state.employees.map((e) => ({
             id: e.id, name: e.name, manager: !!e.manager, pinHash: pinHashFor(opts.key, e.id, e.pin),
           })),
-          today: state.today.concat(state.sheet.map((r) => ({
-            event_id: r.event_id, emp_id: r.emp_id, action: r.action, time: r.tablet_time,
-          }))),
+          today: log.filter((r) => shopDay(r.time) === today)
+            .map((r) => ({ event_id: r.event_id, emp_id: r.emp_id, action: r.action, time: r.time.toISOString() })),
+          // the Sheet's own reading of the fortnight before today, from backend/Logic.gs
+          openShifts: SM.openShiftsBefore(log, today, OPEN_SHIFT_DAYS)
+            .map((s) => ({ emp_id: s.emp_id, date: s.date })),
         };
+        if (state.omitOpenShifts) delete payload.openShifts;
         if (state.holdBootstrap) {
           state.held.push(() => redirect(payload));   // answer later, with this older view
           return undefined;

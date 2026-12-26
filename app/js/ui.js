@@ -41,9 +41,9 @@ var SMUi = (function () {
   };
 
   // the last data read from IndexedDB
-  var data = { shopName: '', employees: [], events: [], allEvents: [], pending: 0, oldest: null,
-               lastSyncAt: null, sync: {}, persisted: false, device: '', locks: {},
-               offlineReady: false };
+  var data = { shopName: '', employees: [], events: [], allEvents: [], serverOpenShifts: null,
+               pending: 0, oldest: null, lastSyncAt: null, sync: {}, persisted: false,
+               device: '', locks: {}, offlineReady: false };
 
   var timers = { idle: null, confirm: null, lock: null };
 
@@ -98,6 +98,8 @@ var SMUi = (function () {
         // allEvents keeps earlier days for the manager's "never clocked out" notice;
         // the staff screens only ever see today
         data.allEvents = SMState.merge(boot.today, outbox);
+        // what the Sheet itself says about earlier days (null until a bootstrap reports it)
+        data.serverOpenShifts = Array.isArray(boot.openShifts) ? boot.openShifts : null;
         data.events = SMState.todayOnly(data.allEvents, new Date());
         data.pending = outbox.length;
         data.oldest = outbox.length ? outbox[0].tablet_time : null;

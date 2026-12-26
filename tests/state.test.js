@@ -314,6 +314,54 @@ test('a no-break shift from an earlier day with no Out is still an open shift', 
     [{ emp_id: 'E001', date: '2026-12-08' }]);
 });
 
+test('the tablet and the backend list the same open shifts from the same taps', () => {
+  const evs = [
+    ev('in', '08:00', { emp: 'E001', day: 7 }),                                    // never out
+    ev('in', '09:00', { emp: 'E002', day: 7 }), ev('out', '17:00', { emp: 'E002', day: 7 }),
+    ev('in', '08:30', { emp: 'E003', day: 8 }), ev('break_start', '12:00', { emp: 'E003', day: 8 }),
+    ev('in', '08:31', { emp: 'E004', day: 9 }),                                    // today
+  ];
+  assert.deepStrictEqual(S.openShiftsBefore(evs, nz(9, '12:00')),
+    SM.openShiftsBefore(evs, '2026-12-09', 14));
+});
+
+// ------------------------------------------------------------------ the Sheet's open shifts
+test("the Sheet’s open shifts and the tablet’s own are one list, each shift once", () => {
+  const server = [{ emp_id: 'E009', date: '2026-12-05' }, { emp_id: 'E001', date: '2026-12-07' }];
+  const evs = [
+    ev('in', '09:00', { emp: 'E001', day: 7 }),                   // the same shift, still in the outbox
+    ev('in', '09:00', { emp: 'E002', day: 8 }),                   // only this tablet knows about this one
+  ];
+  assert.deepStrictEqual(S.mergeOpenShifts(server, evs, nz(9, '12:00')), [
+    { emp_id: 'E009', date: '2026-12-05' },
+    { emp_id: 'E001', date: '2026-12-07' },
+    { emp_id: 'E002', date: '2026-12-08' },
+  ]);
+});
+
+test("a shift the tablet can see is finished drops off the Sheet’s list", () => {
+  const server = [{ emp_id: 'E001', date: '2026-12-07' }];
+  // the Out is still waiting in the outbox, so the Sheet does not have it yet
+  const evs = [ev('in', '09:00', { emp: 'E001', day: 7 }), ev('out', '17:00', { emp: 'E001', day: 7 })];
+  assert.deepStrictEqual(S.mergeOpenShifts(server, evs, nz(9, '12:00')), []);
+});
+
+test('a second shift the same day that is still open survives a finished first one', () => {
+  const server = [{ emp_id: 'E001', date: '2026-12-07' }];
+  const evs = [ev('in', '08:00', { emp: 'E001', day: 7 }), ev('out', '11:00', { emp: 'E001', day: 7 }),
+               ev('in', '15:00', { emp: 'E001', day: 7 })];
+  assert.deepStrictEqual(S.mergeOpenShifts(server, evs, nz(9, '12:00')),
+    [{ emp_id: 'E001', date: '2026-12-07' }]);
+});
+
+test("with no list from the Sheet the notice is just this tablet’s records", () => {
+  const evs = [ev('in', '09:00', { emp: 'E001', day: 7 })];
+  assert.deepStrictEqual(S.mergeOpenShifts(null, evs, nz(9, '12:00')),
+    S.openShiftsBefore(evs, nz(9, '12:00')));
+  assert.deepStrictEqual(S.mergeOpenShifts([], [], nz(9, '12:00')), []);
+  assert.deepStrictEqual(S.mergeOpenShifts([{ emp_id: '', date: '' }], [], nz(9, '12:00')), []);
+});
+
 test('a shop day reads as a date with no time-zone guessing', () => {
   assert.strictEqual(S.fmtDayKey('2026-12-23'), 'Wednesday 23 December');
   assert.strictEqual(S.fmtDayKey('2026-01-01'), 'Thursday 1 January');

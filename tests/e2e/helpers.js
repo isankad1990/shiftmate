@@ -24,17 +24,36 @@ const nzHourMinute = (at) =>
     hourCycle: 'h23' }).format(at);
 
 /**
- * A timestamp at `hhmm` shop time on today's shop date. NZ is +13:00 in summer and +12:00
- * in winter, so try both and keep the one that really reads back as that wall-clock time.
+ * A timestamp at `hhmm` shop time on the shop day `day` ('YYYY-MM-DD'). NZ is +13:00 in
+ * summer and +12:00 in winter, so try both and keep the one that really reads back as
+ * that wall-clock time.
  */
-function nzToday(hhmm) {
-  const day = nzDate();
+function nzAt(day, hhmm) {
   for (const offset of ['+13:00', '+12:00']) {
     const at = new Date(`${day}T${hhmm}:00${offset}`);
     if (nzDate(at) === day && nzHourMinute(at) === hhmm) return at.toISOString();
   }
   throw new Error(`cannot build ${hhmm} shop time on ${day}`);
 }
+
+const nzToday = (hhmm) => nzAt(nzDate(), hhmm);
+
+/** The shop day `back` days before today, as 'YYYY-MM-DD'. */
+const nzDayKey = (back = 0) => nzDate(new Date(Date.now() - back * 86400000));
+
+/** The same words app/js/state.js puts on a shop day: "Wednesday 23 December". */
+function shopDayLabel(dayKey) {
+  const [y, m, d] = dayKey.split('-').map(Number);
+  const at = new Date(Date.UTC(y, m - 1, d, 12));
+  return new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', weekday: 'long', day: 'numeric',
+    month: 'long' }).format(at).replace(',', '');
+}
+
+let sheetSeq = 0;
+/** A row the fake Apps Script's Time log already holds (what the tablet never saw). */
+const sheetRow = (empId, action, dayKey, hhmm) =>
+  ({ event_id: `sheet-${++sheetSeq}`, emp_id: empId, action, tablet_time: nzAt(dayKey, hhmm),
+     received: new Date().toISOString() });
 
 let eventSeq = 0;
 const serverEvent = (empId, action, hhmm) =>
@@ -190,5 +209,6 @@ const duplicateIds = (server) => {
   return dupes;
 };
 
-module.exports = { SHOTS, STAFF, nzToday, seededToday, serverEvent, connect, proxyToFake, signIn,
+module.exports = { SHOTS, STAFF, nzToday, nzAt, nzDayKey, shopDayLabel, sheetRow,
+                   seededToday, serverEvent, connect, proxyToFake, signIn,
                    pendingCount, seedOutbox, savedConn, bootstrapAt, shot, logFor, duplicateIds };

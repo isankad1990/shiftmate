@@ -24,6 +24,9 @@ Call at start-up, every 10 minutes, and on the `online` event. Cache the result 
   ],
   "today": [
     { "event_id": "uuid", "emp_id": "E001", "action": "in", "time": "2026-12-23T19:58:00.000Z" }
+  ],
+  "openShifts": [
+    { "emp_id": "E005", "date": "2026-12-22" }
   ]
 }
 ```
@@ -32,6 +35,11 @@ Call at start-up, every 10 minutes, and on the `online` event. Cache the result 
 - Test vector: key `12345678`, id `E001`, PIN `0420` → `e24ecf01b1efecdc2409ac58e97aaa0636e93a2303c082559af5f39b67dcd769`.
 - `manager` is a boolean (Employees sheet "Manager" checkbox).
 - `today` = taps already on the server for today (shop time). Merge with local unsynced events to show who is working.
+- `openShifts` = shifts with no `out` on the **14 shop days before today**, oldest first — someone who forgot
+  to clock out. Built from the Time log with the same `SM.buildShifts` the weekly report uses, so a time a
+  manager adds or corrects in the Sheet closes the shift and it leaves the list by itself. Today is never in it.
+  The tablet shows these to the manager only (it adds anything still in its own outbox). A reply with no
+  `openShifts` field at all is an older deployment: the tablet then falls back to its own records and says so.
 
 ## POST (body = JSON string, sent as text/plain)
 ```json
