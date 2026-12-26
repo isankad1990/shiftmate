@@ -5,6 +5,10 @@
  * already in IndexedDB (so the tablet opens with no Wi-Fi), then starts the sync loops.
  * With no connection saved it opens straight to setup instead.
  * Nothing on screen waits for the network.
+ *
+ * The service worker is registered separately and never blocks any of this: the first
+ * launch of a brand-new tablet needs Wi-Fi anyway (there is nothing cached and no
+ * connection saved), and from then on it is the service worker that serves this page.
  */
 'use strict';
 (function () {
@@ -14,6 +18,7 @@
     SMUi.tickClocks();
     setInterval(SMUi.tickClocks, 1000);
     SMSync.onChange(function () { SMUi.refresh(); });
+    SMUpdate.start();                    // keep a copy of the app on the tablet
 
     SMDb.requestPersist()
       .then(function () { return SMUi.reload(); })

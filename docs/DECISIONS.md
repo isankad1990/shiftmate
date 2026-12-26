@@ -101,14 +101,20 @@ to being overruled.
   so the tablet cannot see an older open shift the server already has; the notice therefore catches
   the stuck-outbox case reliably and the rest only while the data is still cached. Making it
   complete needs the backend to report open shifts, which would be an API change.
+- **That notice says "From this tablet's records", until the backend reports open shifts.**
+  *(Isanka, M4.)* An empty notice would otherwise read as "nobody is stuck", which it cannot
+  promise. Naming where the list comes from is honest and costs one short sentence. M5 adds the
+  backend side; the words come out again when the list is actually complete.
 - **`toDate(null)` is not 1 January 1970.** A missing timestamp now reads as an invalid date, so
   "how long ago" and the drift check cannot silently report 56 years.
 
 ## Screens
 
-- **System font stack, no Google Fonts.** *(judgement call)* The mock-ups load Inter and Space
-  Grotesk from a CDN; the tablet must open with no Wi-Fi. The type is therefore a little less
-  tight than the mock-ups. Self-hosting the two fonts in M4 is still open.
+- **System font stack, no Google Fonts — and no self-hosted webfonts either.** *(Isanka, M4 —
+  this settles the question M2 left open.)* The mock-ups load Inter and Space Grotesk from a CDN;
+  the tablet must open with no Wi-Fi. Self-hosting them would have meant ~200 KB more in the
+  service worker cache and two more files to keep in `SHELL`, to make one shop's time clock a
+  little tighter. The type is a little less tight than the mock-ups. Not revisiting this.
 - **The footer says "Weekly report: Sunday 10:00 pm" with no owner email.** *(judgement call)*
   `S1Home` shows "to [OWNER EMAIL]", but `bootstrap` does not return it.
 - **Offline shows the banner at once; online it waits until the oldest waiting entry is more than
@@ -120,6 +126,50 @@ to being overruled.
   being saved.** A second press on a laggy tablet would otherwise record a second event.
 - **My day always shows all four steps** (In, Break start, Break end, Out) with "Next" and "—",
   per `S1MyDay`, rather than only the taps recorded so far.
+
+## Offline and updates (M4)
+
+- **`sw.js` imports `js/version.js`, so `CACHE_VERSION` is never written by hand.**
+  `CLAUDE.md` rule 9 says bump it on every release; a rule you have to remember is a rule that
+  gets forgotten, and forgetting it means tablets quietly keep serving the old app. The cache
+  name is built from `APP_VERSION` instead. This only works if the browser compares the bytes of
+  *imported* scripts during an update check — `tests/e2e/sw-version.spec.js` proves on Chromium
+  that it does: sw.js stayed byte-identical, only the imported constant changed, and the update
+  was found (with a control pass that found nothing when nothing had changed). Nothing is
+  bumped by hand; `tests/sw.test.js` fails if a version literal ever appears in sw.js.
+- **The worker is registered with `updateViaCache: 'none'`.** The default, `'imports'`, lets the
+  HTTP cache answer the update check for imported scripts — and `js/version.js` is the one file
+  that changes in a release where nothing else did. `app/_headers` asks Netlify for `no-cache` on
+  sw.js, js/version.js and index.html as well; either alone would do, and a tablet that never
+  updates is expensive to diagnose from a different city.
+- **The app shell is cache-first, never revalidated.** *(judgement call)* A shell file only ever
+  changes with a new `CACHE_VERSION`, so there is nothing to check; and a tablet with no Wi-Fi
+  must not sit waiting for a network timeout before drawing Home.
+- **A navigation request is answered with the cached `index.html` whatever the path**, so an
+  installed tablet opens from the home-screen icon with no Wi-Fi.
+- **Nothing addressed to Apps Script is ever cached.** The fetch handler ignores every non-GET
+  and every off-origin request, and names `script.google.com` / `googleusercontent.com`
+  explicitly. A cached sync reply would be a wrong reply, and the sync is the one thing that must
+  always be live.
+- **A new version installs in the background but waits for the tablet to be idle.**
+  *(judgement call)* `skipWaiting()` on install would reload the page under whoever is standing
+  at the counter — mid-PIN, or with a finger over "Start break". The worker therefore sits in
+  `waiting` until `app/js/update.js` sees Home, nobody signed in and no tap being saved; that is
+  how the tablet idles, so in practice the update lands seconds after the last person walks away.
+  A tap already made is safe either way: it is in IndexedDB before anything else and the new
+  version sends it. The reload is about the screen, not the data.
+- **`SMUi.goHome()` calls `SMUpdate.onIdle()`, with a 5-second poll behind it.** *(judgement
+  call)* The hook makes the update land the moment the tablet goes quiet; the poll is there
+  because missing the hook once would leave a tablet on the old version until someone rebooted it.
+- **The update check runs every 30 minutes and on `online`, and fails silently.** A shop with no
+  Wi-Fi would otherwise log an error every half hour.
+- **The maskable icon is a separate file, not the 512 one re-labelled.** Android crops a maskable
+  icon to the launcher's shape, so only the middle 80% is safe. The poc clock *just* fits that
+  circle; `tools/make-maskable-icon.js` redraws it smaller with real margin. Placeholder artwork
+  like the poc icons — M6 replaces both.
+- **The manager panel has a "Works without Wi-Fi" row.** *(judgement call)* It is the one thing
+  about M4 that can silently not be true on a given tablet, and M5 installs on a real device from
+  a different city.
 
 ## Code and tests
 

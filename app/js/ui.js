@@ -42,7 +42,8 @@ var SMUi = (function () {
 
   // the last data read from IndexedDB
   var data = { shopName: '', employees: [], events: [], allEvents: [], pending: 0, oldest: null,
-               lastSyncAt: null, sync: {}, persisted: false, device: '', locks: {} };
+               lastSyncAt: null, sync: {}, persisted: false, device: '', locks: {},
+               offlineReady: false };
 
   var timers = { idle: null, confirm: null, lock: null };
 
@@ -81,6 +82,8 @@ var SMUi = (function () {
     clearTimeout(timers.lock);
     renderHome();
     show('home');
+    // the tablet has just gone quiet: a new version that is waiting may take over now
+    if (typeof SMUpdate !== 'undefined') SMUpdate.onIdle();
   }
 
   // ------------------------------------------------------------------ data
@@ -102,6 +105,9 @@ var SMUi = (function () {
         data.sync = sync;
         data.persisted = r[4];
         data.locks = locks;
+        // a controller means this page was served by the service worker, so the app
+        // shell is cached and the tablet will open with no Wi-Fi
+        data.offlineReady = !!(navigator.serviceWorker && navigator.serviceWorker.controller);
         return data;
       });
   }

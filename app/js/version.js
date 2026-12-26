@@ -1,8 +1,9 @@
 /* ShiftMate — the one version constant.
  *
- * Sent to the Sheet as status.version (docs/API.md) and shown on the Manager screen.
- * sw.js CACHE_VERSION must be bumped to match on every release (CLAUDE.md rule 9);
- * M4 tests whether sw.js can importScripts('js/version.js') and still pick up updates.
+ * Sent to the Sheet as status.version (docs/API.md), shown on the Manager screen, and
+ * imported by sw.js to build CACHE_VERSION. Bumping this number IS the release
+ * (CLAUDE.md rule 9) — tests/e2e/sw-version.spec.js proves a tablet picks up a change
+ * here even though sw.js itself has not changed a byte.
  */
 'use strict';
 var APP_VERSION = '1.0.0';

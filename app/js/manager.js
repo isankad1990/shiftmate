@@ -167,6 +167,8 @@ var SMManager = (function () {
       ? SMState.fmtTime(new Date(data.oldest)) + ' · ' + SMState.fmtAgo(data.oldest, now)
       : '—');
     row(list, 'Storage protected', data.persisted ? 'Yes' : 'No', data.persisted ? 'good' : 'warn');
+    row(list, 'Works without Wi-Fi', data.offlineReady ? 'Yes' : 'Not yet',
+      data.offlineReady ? 'good' : 'warn');
     row(list, 'Staff list updated', sync.lastBootstrapAt
       ? SMState.fmtAgo(sync.lastBootstrapAt, now) : 'Not yet');
     row(list, 'Device name', (data.device || '') || '—');
@@ -193,8 +195,11 @@ var SMManager = (function () {
         var emp = SMUi.employee(s.emp_id);
         return '<li>' + ((emp && emp.name) || s.emp_id) + ' — ' + SMState.fmtDayKey(s.date) + '</li>';
       }).join('');
-      notice.innerHTML = '<strong>Someone never clocked out.</strong> Fix it in the ShiftMate ' +
-        'Google Sheet, on the Time log tab.<ul>' + items + '</ul>';
+      // "From this tablet's records": bootstrap only ever returns today, so this list is
+      // what THIS tablet still holds — reliable for a stuck outbox, incomplete for the
+      // rest. Saying so stops it reading as the whole picture (docs/DECISIONS.md).
+      notice.innerHTML = '<strong>Someone never clocked out.</strong> From this tablet’s ' +
+        'records. Fix it in the ShiftMate Google Sheet, on the Time log tab.<ul>' + items + '</ul>';
     } else {
       notice.hidden = true;
     }

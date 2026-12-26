@@ -1,0 +1,32 @@
+# Netlify response headers for the ShiftMate tablet (this file is served from the
+# publish directory, app/, and is not itself served to the browser).
+#
+# Three files must never be answered from a stale HTTP cache, or a tablet would keep
+# running an old release for ever:
+#
+#   sw.js           the update check re-fetches it; a cached copy means no new version
+#   js/version.js   sw.js imports it, and it is the ONLY file that changes in a release
+#                   where nothing else did (tests/e2e/sw-version.spec.js)
+#   index.html      names every script; a cached copy would load the old file list
+#
+# no-cache is not "do not store": the browser still keeps a copy, it just has to ask the
+# server whether it is still current. On a tablet with no Wi-Fi nothing is asked at all —
+# the service worker answers from its own cache, which is the whole point.
+#
+# Everything else (css/, the other js/, the icons) is versioned by CACHE_VERSION inside
+# the service worker, so the HTTP cache may hold it as long as it likes.
+
+/sw.js
+  Cache-Control: no-cache
+
+/js/version.js
+  Cache-Control: no-cache
+
+/index.html
+  Cache-Control: no-cache
+
+/
+  Cache-Control: no-cache
+
+/manifest.json
+  Cache-Control: no-cache
