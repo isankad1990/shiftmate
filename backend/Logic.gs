@@ -144,6 +144,27 @@ var SM = (function () {
     return Math.round(((c.out - c.in) - brk) / 36e5 * 100) / 100;
   }
 
+  // ------------------------------------------------------------------ the web app link
+  /**
+   * The tablet's own rule for a deployed web app link, mirrored from `looksLikeWebAppUrl`
+   * in app/js/state.js so the Sheet refuses exactly what the tablet would refuse: a `/dev`
+   * link, a link to the Sheet itself, or anything that is not a `/exec` deployment.
+   *
+   * It cannot tell a *live* deployment from a stale one — only a health call can
+   * (`checkWebAppUrl_` in Code.gs), which is why the menu does both.
+   */
+  function looksLikeWebAppUrl(url) {
+    return /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(String(url || '').trim());
+  }
+
+  /**
+   * A fresh 8-digit pairing key. `rand` is injected (Math.random in Apps Script) so a test
+   * can pin the ends of the range; one rule for both the first key and every later one.
+   */
+  function newPairingKey(rand) {
+    return String(Math.floor(10000000 + rand() * 90000000));   // 10000000-99999999, never 9 digits
+  }
+
   // ------------------------------------------------------------------ PIN hash
   /** Hex SHA-256 of `${pairingKey}:${empId}:${pin}`; `sha256Bytes` is injected (Apps Script or Node). */
   function pinHash(sha256Bytes, pairingKey, empId, pin) {
@@ -173,6 +194,7 @@ var SM = (function () {
     isDate: isDate, NE: NE, NB: NB, ACTIONS: ACTIONS, FIELD: FIELD,
     setLocalParts: setLocalParts, addDays: addDays, weekKeyOf: weekKeyOf, weekDays: weekDays,
     cutoffPassed: cutoffPassed, buildShifts: buildShifts, openShiftsBefore: openShiftsBefore,
+    looksLikeWebAppUrl: looksLikeWebAppUrl, newPairingKey: newPairingKey,
     shiftCells: shiftCells,
     shiftStatus: shiftStatus, paidHours: paidHours, pinHash: pinHash,
     weeksDue: weeksDue, updateDue: updateDue,

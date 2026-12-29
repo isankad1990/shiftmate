@@ -4,7 +4,12 @@ A step-by-step checklist for Isanka. Nothing here is automated: the backend is p
 by hand and the app is dropped onto Netlify by hand, on purpose — one shop, one tablet, no build step.
 
 Work top to bottom. Each step says **what to check** before moving on.
-Never put a real pairing key in a file, a commit or a screenshot: it is the owner's master code.
+
+> **The pairing key is the owner's master code.** Never type it into a chat, an email, a text message, a
+> commit or a screenshot — with it, anyone can read the staff list and write taps into the Sheet. Read it
+> off **ShiftMate › Show tablet connection details** and type it straight into the tablet.
+> If it has been seen by someone who should not have it, replace it: **ShiftMate › Change pairing key…**
+> (then reconnect each tablet, §5).
 
 ---
 
@@ -15,35 +20,69 @@ open the Sheet → **Extensions › Apps Script**.
 
 **Files to paste** (replace the whole file contents; do not merge by hand):
 
-| Repo file | Apps Script file | Changed in M5a? |
+| Repo file | Apps Script file | Changed since the last paste? |
 |---|---|---|
-| `backend/Logic.gs` | `Logic.gs` | **yes** — new `SM.openShiftsBefore()` |
-| `backend/Code.gs` | `Code.gs` | **yes** — `bootstrap` now returns `openShifts` |
+| `backend/Logic.gs` | `Logic.gs` | **yes** — `SM.openShiftsBefore()` (M5a), `SM.looksLikeWebAppUrl()` and `SM.newPairingKey()` (M5b) |
+| `backend/Code.gs` | `Code.gs` | **yes** — `bootstrap` returns `openShifts` (M5a); *Set web app link…* and *Change pairing key…* (M5b) |
 | `backend/Report.gs` | `Report.gs` | no |
 | `backend/TestData.gs` | `TestData.gs` | no (this file is deleted at hand-over, M6) |
 
+After pasting, reload the Sheet once (or run `onOpen` from the editor) so the ShiftMate menu shows the two
+new items.
+
 Then **Save** (Ctrl+S). Saving is what the 15-minute `tick()` timer picks up.
 
-**The web app does not follow a save.** It serves whichever *version* is deployed, so:
+**The web app does not follow a save.** It serves whichever *version* is deployed, so deploy one.
+
+**The first time (this Sheet has never had a web app):**
+
+> **Deploy › New deployment › ⚙️ (select type) › Web app**
+> · Execute as: **Me** · Who has access: **Anyone** › **Deploy**
+
+**Every time after that (a web app already exists — this is the M5a update):**
 
 > **Deploy › Manage deployments › (the existing web app) › ✏️ Edit › Version: `New version` › Deploy**
 
-Do **not** use "New deployment": that creates a second web app with a different `/exec` link, while the
-tablet still talks to the old one.
+Once a web app exists, do **not** use "New deployment" again: that makes a *second* web app with a
+different `/exec` link, while the tablet still talks to the old one.
 
 **Check:** the dialog shows a higher version number and the web app link is **unchanged**
-(the same `/macros/s/…/exec`). If the link changed, you made a new deployment — delete it and edit the
-original one instead.
+(the same `/macros/s/…/exec`). If the link changed on an update, you made a new deployment — delete it and
+edit the original one instead.
+
+**Copy the Web app URL out of that dialog before you close it.** Step 1b needs it, and that dialog is the
+only place Google shows it.
 
 While the old version is still live the tablet keeps working: with no `openShifts` in the reply it falls
 back to its own records and says so on the notice.
+
+### 1b. Tell the Sheet its own web app link
+
+The Sheet cannot work this link out for itself. `ScriptApp.getService().getUrl()` — what *Show tablet
+connection details* used to show — returns a **different `/exec` id** that answers
+**"Sorry, unable to open the file"**: exactly the wrong link to hand a tablet. So the real one is pasted in
+once and checked:
+
+> **ShiftMate › Set web app link…** → paste the Web app URL from step 1 → **OK**
+
+It is checked before it is saved: the link must look like `https://script.google.com/macros/s/…/exec`
+(the same rule the tablet uses — no `/dev`, not the Sheet's own link) **and** answer `{"ok":true}` to a
+health call carrying this Sheet's pairing key. Anything else is refused, with the exact answer that came
+back, and **nothing is saved** — so the saved link is always one that works.
+
+**Check:** **ShiftMate › Show tablet connection details** now shows that link together with the 8-digit
+pairing key — the two values the tablet asks for in §4. If it instead tells you how to get the link, the
+save did not happen; read the message it gave you and paste the link again.
+
+Do this again after any deployment change that alters the link (a new deployment, or a deployment you
+deleted and remade).
 
 ---
 
 ## 2. Backend — check `bootstrap` in a browser
 
-Get the two values from the Sheet: **ShiftMate › Show tablet connection details** (web app link and the
-8-digit pairing key).
+Get the two values from the Sheet: **ShiftMate › Show tablet connection details** (the link you saved in
+step 1b, and the 8-digit pairing key).
 
 Open this in a browser tab, with your own values in place of the placeholders:
 
@@ -63,6 +102,9 @@ You will end up on `script.googleusercontent.com` (Apps Script always redirects)
 **Check, in order:**
 
 1. `"ok":true` — if it reads `{"ok":false,"error":"bad key"}` the key is wrong, or this is the wrong Sheet.
+   If instead you get a Google error page ("Sorry, unable to open the file"), the link is not the live
+   deployment's — go back to step 1b. (*Set web app link…* makes this same call for you, which is why it
+   refuses a link like that.)
 2. **`openShifts` is there**, even as `[]`. If the field is missing, step 1's *New version* did not happen.
 3. `employees` lists your staff, each with a 64-character `pinHash` and no PIN in plain text.
 4. `today` holds today's taps only.
@@ -79,12 +121,21 @@ a zip of the repo.
 
 1. Make sure `app/js/version.js` holds the version you mean to ship (`APP_VERSION = '1.0.0-rc1'`).
    Bumping it *is* the release: the service worker builds its cache name from it (CLAUDE.md rule 9).
-2. Netlify → log in → open the **existing** ShiftMate site. Do **not** use "Add new site": the tablet's
-   home-screen icon points at the current address.
-3. Open the site's **Deploys** tab. There is a drop zone for a folder near the deploy list (Netlify words it
+2. Netlify → log in → **check the ShiftMate site is still in the account** and note its address. A site
+   nobody has touched for a while may have been deleted, or sit under a different team than you remember.
+   If it is gone you will have to add a new site, and its address changes — which means re-installing on
+   the tablet (§4 step 1) and setting the link again on each tablet (Manager › Change connection).
+3. **If the POC app is installed on the emulator, uninstall it first.** The POC was served from this same
+   Netlify origin, so Chrome treats it as the same app: its old service worker, IndexedDB and home-screen
+   icon are all still there, and you would be testing a mix of the two.
+   Long-press the old icon → *Uninstall* (or Settings › Apps), then clear Chrome's data for that site
+   (Chrome ⋮ › Settings › Site settings › All sites → the site → *Clear & reset*).
+4. Open the **existing** ShiftMate site. Do **not** use "Add new site": the tablet's home-screen icon
+   points at the current address.
+5. Open the site's **Deploys** tab. There is a drop zone for a folder near the deploy list (Netlify words it
    differently from one UI version to the next — it is the box that asks you to drag and drop your site
    folder).
-4. Drag the **`app` folder** from Windows Explorer onto that drop zone and wait for the deploy to go green.
+6. Drag the **`app` folder** from Windows Explorer onto that drop zone and wait for the deploy to go green.
 
 **Check:** open `https://<your-site>.netlify.app/` — the app appears (Home, or "Connect this tablet" in a
 fresh browser). On a connected tablet the Manager panel's **App version** row reads **1.0.0-rc1**.
@@ -105,8 +156,10 @@ Two ways to see it:
 - **Browser:** open that URL, F12 → **Network** → reload → click the `sw.js` row → *Response headers*.
 - **PowerShell:**
   ```powershell
-  (Invoke-WebRequest -Uri "https://<your-site>.netlify.app/sw.js" -Method Head).Headers["Cache-Control"]
+  (Invoke-WebRequest -Uri "https://<your-site>.netlify.app/sw.js" -Method Head -UseBasicParsing).Headers["Cache-Control"]
   ```
+  `-UseBasicParsing` matters on Windows PowerShell 5.1: without it the command can fail on a machine where
+  Internet Explorer has never been set up.
 
 **Check:** `no-cache` is in there (Netlify may add `public` or an `etag` too — that is fine; what matters is
 that it is not something like `max-age=31536000`). Then do the same for `/js/version.js`.
@@ -138,6 +191,10 @@ names and PINs in here before you start:
 Start the AVD (Pixel Tablet, API 36), rotate to **landscape**, and keep the Sheet open on the desktop.
 
 **1. Install**
+
+*First:* if an older ShiftMate or POC icon is on the home screen, uninstall it and clear the site's data
+(§3 step 3) — same origin, so Chrome treats the POC as this app.
+
 1. Chrome on the emulator → `https://<your-site>.netlify.app/`.
 2. Chrome **⋮ › Add to Home screen / Install app** → confirm.
 3. Open ShiftMate from the **home-screen icon**, not from Chrome.
@@ -145,8 +202,9 @@ Start the AVD (Pixel Tablet, API 36), rotate to **landscape**, and keep the Shee
 
 **2. First setup**
 1. The app opens on **Connect this tablet**.
-2. Paste the web app link, type the 8-digit pairing key (use **Show** to check it), device name
-   `Emulator tablet`, then **Save and test**.
+2. Paste the web app link and type the 8-digit pairing key — both from **ShiftMate › Show tablet
+   connection details** (use **Show** to check the key) — device name `Emulator tablet`, then
+   **Save and test**.
    *Check:* a green "Connected to <shop> · N people on the staff list", then Home with the staff tiles.
 3. Open **Manager › Use pairing key** and enter the 8 digits.
    *Check:* Connection **Connected**, Last sync a moment ago, Waiting to send **0**,
@@ -219,11 +277,33 @@ Start the AVD (Pixel Tablet, API 36), rotate to **landscape**, and keep the Shee
 
 ---
 
+## 5. If the pairing key has to be changed
+
+Only when it has leaked (typed into a chat, emailed, photographed) or a tablet has been lost.
+
+1. Sheet → **ShiftMate › Change pairing key…** → confirm. The new 8-digit key is shown straight away; read
+   it off the screen (it is also on *Show tablet connection details* whenever you need it again).
+2. On **every** tablet: **Manager › Change connection** → the same web app link → the new key →
+   **Save and test**.
+
+Between the two steps a tablet cannot reach the Sheet. Nothing is lost: staff keep tapping, the taps wait
+in the tablet's outbox and are sent the moment it is reconnected. The Tablet status tab will report the
+tablet offline until then (and may email an offline alert), and the staff PIN hashes change with the key,
+so the tablet picks up a fresh staff list on reconnecting.
+
+**Check:** on each tablet, Manager shows Connection **Connected** and Waiting to send back at **0**, and
+the Sheet's Tablet status row for it has a fresh *Last seen*.
+
+---
+
 ## If something is wrong
 
 | What you see | Where to look |
 |---|---|
 | `{"ok":false,"error":"bad key"}` | Wrong pairing key, or the web app link of a different Sheet. |
+| "Sorry, unable to open the file" on the link | Not the live deployment's link. Take it from Deploy › Manage deployments and redo step 1b. |
+| *Show tablet connection details* explains how to get the link instead of showing one | Nothing is saved yet: step 1b. It never guesses the link. |
+| *Set web app link…* refuses the link | The message says what came back. A web page instead of JSON = not the live deployment; `bad key` = another Sheet's web app; HTTP 403/404 = the deployment's access is not "Anyone". |
 | `openShifts` missing from `bootstrap` | Step 1: *Manage deployments › Edit › New version* was skipped. |
 | The tablet keeps the old version after a deploy | §3b: `cache-control: no-cache` on `sw.js` and `js/version.js` — and did `APP_VERSION` change? |
 | "Could not reach that link" during setup | The link must start `https://script.google.com/macros/s/` and end `/exec` — not `/dev`, not the Sheet URL. |

@@ -64,9 +64,14 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
 - Verify any claim about browser/Android/Apps Script behaviour (docs or a test) before relying on it.
 - Ask before adding dependencies, a framework or a build step.
 
-## Status (27 Dec 2026)
+## Status (29 Dec 2026)
 - Backend built and verified in real Google: TEST report emailed + saved to Drive with correct totals.
 - POC verified: offline save → sync with no duplicates on desktop Chrome and the Android emulator (Pixel Tablet, API 36).
 - M1–M4 done and pushed: data layer, screens, manager + setup, offline/PWA.
 - M5a done (code only): `bootstrap` returns `openShifts`, the manager notice uses it, `docs/DEPLOY.md` written,
-  APP_VERSION 1.0.0-rc1. Next: Isanka deploys by hand (`docs/DEPLOY.md`), then M5b — the emulator run.
+  APP_VERSION 1.0.0-rc1.
+- M5b in progress (real deployment). The web app is deployed and `bootstrap` answers `ok:true` with
+  `openShifts`. Fixed from that run: the Sheet no longer guesses its own web app link —
+  **ShiftMate › Set web app link…** saves a health-checked link in Script Properties (`getService().getUrl()`
+  returned a dead `/exec` id), and **Change pairing key…** rotates the key. Next: Isanka repastes the backend,
+  deploys a new version, sets the link, then the emulator run (`docs/DEPLOY.md` §3–§4).

@@ -187,6 +187,47 @@ to being overruled.
   about M4 that can silently not be true on a given tablet, and M5 installs on a real device from
   a different city.
 
+## Deploying and the pairing key (M5b)
+
+- **The web app link is typed into the Sheet once and saved in Script Properties
+  (`WEB_APP_URL`), never read from `ScriptApp.getService().getUrl()`.** *(Isanka, M5b — found in
+  the real Sheet.)* `getService().getUrl()` returned a `/exec` link with a **different id** from the
+  deployment's, and that link answers Google's "Sorry, unable to open the file" page. So *Show tablet
+  connection details* was handing the owner a link no tablet can ever use, with nothing on screen to
+  say so. Apps Script has no API for the deployed web app URL — the *Manage deployments* dialog is
+  the only place it exists — so the owner pastes it in and the Sheet remembers it.
+- **No fake-server test could have caught it.** `tests/e2e/fake-apps-script.js` imitates the web app,
+  not the Apps Script *editor*, and `getService()` has no meaning outside real Apps Script. It took a
+  real deployment to see it; the test that exists now is for the half that can be tested.
+- **`Set web app link…` saves only a link that has answered.** It checks the shape with
+  `SM.looksLikeWebAppUrl` (pure, in `Logic.gs`) and then makes the real health call with
+  `UrlFetchApp` — `{"ok":true}` or nothing is saved. A link that is merely well-formed proves
+  nothing: the broken one from `getService()` was well-formed too. The exact answer is shown, because
+  a stale deployment, another Sheet's web app and an access setting of "Only myself" fail in three
+  different ways and the owner has to tell them apart.
+- **The URL rule lives in `Logic.gs` and is a copy of `state.js looksLikeWebAppUrl`, not a shared
+  file.** Same reason as `buildShifts`: the backend file is not shipped to the tablet.
+  `tests/state.test.js` runs both over the same links and asserts they agree, so the Sheet can never
+  save a link the tablet would refuse.
+- **`Show tablet connection details` explains how to get the link when none is saved, instead of
+  guessing one.** Any guess is the bug above. The sentence names the two clicks
+  (*Deploy › Manage deployments*, then *Set web app link…*).
+- **`Change pairing key…` asks first, then shows the new key.** The key is the one secret in the
+  system and it lives in plain text on each tablet, so it has to be replaceable without a developer.
+  Rotating it locks every tablet out until it is reconnected (*Manager › Change connection*) — the
+  confirm says so. Nothing is lost while it is locked out: taps wait in the outbox, and because
+  `pinHash` is salted with the pairing key the tablet also takes a fresh staff list on reconnecting.
+- **One rule for making a key: `SM.newPairingKey(rand)`.** *(judgement call.)* `setup()` had the
+  expression inline, so rotation would have been a second copy of it. Writing the test showed the
+  inline version could never produce `99999999` (`10000000 + rand()*89999999`); the shared one spans
+  the whole 8-digit range.
+- **The guide says the key must never go into a chat, an email or a screenshot.** *(Isanka, M5b.)*
+  It is the owner's master code and it is easy to paste somewhere convenient while setting a tablet
+  up. If it does leak there is now something to do about it: *Change pairing key…*.
+- **`docs/DEPLOY.md` distinguishes the first deployment from an update.** *(Isanka, M5b.)* §1 said
+  only "Manage deployments › Edit › New version" and warned against "New deployment" — but a Sheet
+  with no web app yet has nothing to edit, and that is exactly the state the real deployment was in.
+
 ## Code and tests
 
 - **Plain scripts with a `module.exports` footer, like `Logic.gs`** — no framework, no build step,

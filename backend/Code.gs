@@ -10,8 +10,13 @@
  *   Tablet status  last heartbeat from each tablet
  *
  * Web app (Deploy › Web app, Execute as: Me, Who has access: Anyone):
+ *   GET  ?key=…                health check: {ok:true} (also what Set web app link… calls)
  *   GET  ?key=…&op=bootstrap   employees (PINs hashed), shop name, today's taps, open shifts
  *   POST {key, device, events[], status{}}   store taps (deduplicated) + heartbeat
+ *
+ * Script Properties: PAIRING_KEY (the owner's 8-digit master code) and WEB_APP_URL (the deployed
+ * web app link, pasted in by the owner and health-checked — see showConnection for why it is not
+ * read back from Apps Script). FIRST_WEEK stops reports for weeks before ShiftMate was installed.
  *
  * Timer (installed by setup): tick() every 15 min sends the weekly report after Sunday 10 pm,
  * an updated report the next morning if data changed, and offline alerts.
@@ -25,12 +30,20 @@ var T = { emp: 'Employees', log: 'Time log', set: 'Settings', rep: 'Reports', au
 var LOG_HEAD = ['event_id', 'Employee ID', 'Employee', 'Action', 'Time', 'Received', 'Device',
                 'Edited by', 'Edited at', 'Original value', 'Note'];
 var COL = { id: 1, emp: 2, name: 3, action: 4, time: 5, received: 6, device: 7, by: 8, at: 9, orig: 10, note: 11 };
+// How the owner finds the one link that works. Apps Script has no API for it — the deployed
+// web app URL is only in that dialog (see showConnection) — so it is pasted in once and saved.
+var WEB_APP_HOWTO = 'Deploy › Manage deployments › copy the Web app URL (it ends /exec),\n' +
+  'then ShiftMate › Set web app link…\n' +
+  '(First deployment: Deploy › New deployment › Web app, Execute as: Me, Who has access: Anyone.)';
 
 // ====================================================================== setup & menu
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('ShiftMate')
     .addItem('Set up / repair sheets and timers', 'setup')
+    .addItem('Set web app link…', 'setWebAppUrl')
     .addItem('Show tablet connection details', 'showConnection')
+    .addSeparator()
+    .addItem('Change pairing key…', 'changePairingKey')
     .addSeparator()
     .addItem('Send a TEST report for this week now', 'sendTestReport')
     .addItem('Resend last week\'s report', 'resendLastWeek')
@@ -85,7 +98,7 @@ function setup() {
     props.setProperty('FIRST_WEEK', SM.weekKeyOf(new Date()));
   }
   if (!props.getProperty('PAIRING_KEY')) {
-    props.setProperty('PAIRING_KEY', String(Math.floor(10000000 + Math.random() * 89999999)));
+    props.setProperty('PAIRING_KEY', SM.newPairingKey(Math.random));
   }
   // timers: remove ours, then add them once
   ScriptApp.getProjectTriggers().forEach(function (t) {
@@ -95,15 +108,130 @@ function setup() {
   ScriptApp.newTrigger('onEditInstalled').forSpreadsheet(ss).onEdit().create();
 
   try {
-    SpreadsheetApp.getUi().alert('ShiftMate is set up.\n\nNext: Deploy › New deployment › Web app (Execute as: Me, Who has access: Anyone), then ShiftMate › Show tablet connection details.');
+    SpreadsheetApp.getUi().alert('ShiftMate is set up.\n\n' +
+      'Next:\n' +
+      '1. Deploy › New deployment › Web app (Execute as: Me, Who has access: Anyone).\n' +
+      '   Already deployed once? Deploy › Manage deployments › Edit › New version instead.\n' +
+      '2. Copy the Web app URL from that dialog, then ShiftMate › Set web app link…\n' +
+      '3. ShiftMate › Show tablet connection details — those two values go into the tablet.');
   } catch (e) { /* run from the editor */ }
   Logger.log('Pairing key: ' + props.getProperty('PAIRING_KEY'));
 }
 
+/**
+ * The tablet's two values, as saved by setWebAppUrl().
+ *
+ * NOT ScriptApp.getService().getUrl(): in the real Sheet that returned a /exec id that is
+ * not the deployed web app, and it answers "Sorry, unable to open the file" — so the owner
+ * was handed a link no tablet can use. The saved link has been health-checked instead.
+ */
 function showConnection() {
-  var url = ScriptApp.getService().getUrl() || '(not deployed yet — Deploy › New deployment › Web app)';
-  SpreadsheetApp.getUi().alert('Tablet connection\n\nWeb app link:\n' + url +
-    '\n\nPairing key: ' + PropertiesService.getScriptProperties().getProperty('PAIRING_KEY'));
+  var props = PropertiesService.getScriptProperties();
+  var url = props.getProperty('WEB_APP_URL');
+  var ui = SpreadsheetApp.getUi();
+  if (!url) {
+    ui.alert('Tablet connection\n\nNo web app link is saved yet.\n\n' + WEB_APP_HOWTO +
+      '\n\nThe link is saved only once it answers this Sheet, so the tablet is never given a link that does not work.');
+    return;
+  }
+  ui.alert('Tablet connection\n\nWeb app link:\n' + url +
+    '\n\nPairing key: ' + props.getProperty('PAIRING_KEY') +
+    '\n\nType both into the tablet (Connect this tablet). Never email the key, paste it into a chat, or leave it in a screenshot.');
+}
+
+/**
+ * Ask for the deployment's web app link, check it, and save it in Script Properties.
+ *
+ * The check is the point: the link has to look right (SM.looksLikeWebAppUrl, the same rule
+ * the tablet uses) AND answer ok:true to a health call with this Sheet's pairing key. A link
+ * from a dead or foreign deployment then fails here, not on the shop counter.
+ */
+function setWebAppUrl() {
+  var ui = SpreadsheetApp.getUi();
+  var props = PropertiesService.getScriptProperties();
+  var key = props.getProperty('PAIRING_KEY');
+  if (!key) {
+    ui.alert('Run ShiftMate › Set up / repair sheets and timers first — there is no pairing key yet.');
+    return;
+  }
+  var saved = props.getProperty('WEB_APP_URL');
+  var res = ui.prompt('Set web app link',
+    WEB_APP_HOWTO + '\n\nIt looks like:\nhttps://script.google.com/macros/s/…/exec\n\n' +
+    (saved ? 'Saved now:\n' + saved + '\n\nPaste the link:' : 'Paste the link:'),
+    ui.ButtonSet.OK_CANCEL);
+  if (res.getSelectedButton() !== ui.Button.OK) return;
+
+  var url = String(res.getResponseText() || '').trim();
+  if (!SM.looksLikeWebAppUrl(url)) {
+    ui.alert('That is not a web app link.\n\nIt must start https://script.google.com/macros/s/ and end /exec — ' +
+      'not /dev, and not the link to this Sheet.\n\nNothing was saved. You pasted:\n' + (url || '(nothing)'));
+    return;
+  }
+  var problem = checkWebAppUrl_(url, key);
+  if (problem) {
+    ui.alert('That link did not answer as this Sheet\'s web app.\n\n' + problem +
+      '\n\nNothing was saved. Take the link from Deploy › Manage deployments — the Web app URL of the ' +
+      'deployment you edited — not from the editor\'s address bar or an older note.');
+    return;
+  }
+  props.setProperty('WEB_APP_URL', url);
+  ui.alert('Web app link saved, and it answers.\n\n' + url +
+    '\n\nShiftMate › Show tablet connection details shows it with the pairing key whenever you need them.');
+}
+
+/**
+ * Health-check a web app link with the pairing key: GET ?key=… must answer {"ok":true}
+ * (docs/API.md). Returns null when it does, otherwise a sentence saying exactly what came
+ * back — every wrong link fails differently and the owner has to tell them apart.
+ */
+function checkWebAppUrl_(url, key) {
+  var res;
+  try {
+    res = UrlFetchApp.fetch(url + '?key=' + encodeURIComponent(key),
+      { muteHttpExceptions: true, followRedirects: true });
+  } catch (err) {
+    return 'The request failed: ' + (err && err.message || err);
+  }
+  var body = String(res.getContentText() || '').trim();
+  var code = res.getResponseCode();
+  if (code !== 200) return 'The link answered HTTP ' + code + ':\n\n' + body.slice(0, 300);
+  var data = null;
+  try {
+    data = JSON.parse(body);
+  } catch (err2) {
+    // an HTML page here is the very bug this menu item exists for: a /exec id that is not
+    // the live deployment answers "Sorry, unable to open the file"
+    return 'The link answered a web page, not ShiftMate — that is what a /exec link answers when it is not ' +
+      'the live deployment.\n\nIt said:\n' + body.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
+  }
+  if (!data || data.ok !== true) {
+    return 'ShiftMate answered: ' + JSON.stringify(data).slice(0, 300) +
+      (data && data.error === 'bad key'
+        ? '\n\nThat is another Sheet\'s web app — it does not know this Sheet\'s pairing key.' : '');
+  }
+  return null;
+}
+
+/**
+ * Make a new pairing key. Every tablet stops syncing until it is reconnected, so this asks
+ * first; nothing on a tablet is lost in the meantime (taps wait in its outbox).
+ */
+function changePairingKey() {
+  var ui = SpreadsheetApp.getUi();
+  var answer = ui.alert('Change the pairing key?',
+    'A new 8-digit key is made now and the old one stops working at once.\n\n' +
+    'Every tablet must then be reconnected: Manager › Change connection, then type the new key. ' +
+    'Until that is done a tablet keeps recording taps — they wait in its outbox and are sent once it is ' +
+    'reconnected — but nothing reaches this Sheet and the Tablet status tab reports it offline.\n\n' +
+    'Do this if the key has been seen by anyone who should not have it.',
+    ui.ButtonSet.YES_NO);
+  if (answer !== ui.Button.YES) return;
+  var key = SM.newPairingKey(Math.random);
+  PropertiesService.getScriptProperties().setProperty('PAIRING_KEY', key);
+  ui.alert('New pairing key\n\n' + key +
+    '\n\nGo to each tablet now: Manager › Change connection, then type this key. ' +
+    'Do not email it, paste it into a chat, or leave it in a screenshot.\n\n' +
+    '(ShiftMate › Show tablet connection details shows it again if you need it.)');
 }
 
 // ====================================================================== helpers

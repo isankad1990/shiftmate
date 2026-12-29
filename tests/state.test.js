@@ -455,3 +455,22 @@ test('the open shift the buttons use is the last shift the backend would build',
   assert.strictEqual(mine.length, theirs.length);
   assert.strictEqual(S.openShiftOf(mine).break_start.event_id, theirs[theirs.length - 1].break_start.event_id);
 });
+
+// The Sheet refuses a web app link with SM.looksLikeWebAppUrl before it health-checks it, and
+// the tablet refuses one with its own copy of the rule. Two copies, so they are checked against
+// each other here: a link the owner can save must be a link the tablet will accept.
+test('tablet and backend agree on what a web app link looks like', () => {
+  const urls = [
+    'https://script.google.com/macros/s/AKfycbx-9_Qz0123456789abcdefGHIJKLMNOP/exec',
+    '  https://script.google.com/macros/s/AKfycbx123/exec  ',
+    'https://script.google.com/macros/s/AKfycbx123/dev',
+    'https://script.google.com/macros/s/AKfycbx123/exec/',
+    'https://script.google.com/macros/s/AKfycbx123/exec?key=12345678',
+    'https://script.google.com/macros/s//exec',
+    'http://script.google.com/macros/s/AKfycbx123/exec',
+    'https://docs.google.com/spreadsheets/d/AKfycbx123/edit',
+    'https://script.googleusercontent.com/macros/echo?user_content_key=abc',
+    'AKfycbx123', '', '   ', null, undefined,
+  ];
+  urls.forEach((u) => assert.strictEqual(S.looksLikeWebAppUrl(u), SM.looksLikeWebAppUrl(u), String(u)));
+});

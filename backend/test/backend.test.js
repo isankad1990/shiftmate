@@ -274,3 +274,35 @@ test('open shifts: every one of them is a shift the weekly report calls incomple
   });
   assert.strictEqual(byKey['E2|2026-12-14'], 'No break');
 });
+
+// ------------------------------------------------------------------ the web app link (M5b)
+// ScriptApp.getService().getUrl() handed the owner a /exec id that was not the deployment and
+// answered "Sorry, unable to open the file", so the link is typed in and checked instead. This
+// is the look-right half of that check; the health call lives in Code.gs (UrlFetchApp).
+test('web app link: a deployment link is accepted, spaces and all', () => {
+  const url = 'https://script.google.com/macros/s/AKfycbx-9_Qz0123456789abcdefGHIJKLMNOP/exec';
+  assert.strictEqual(SM.looksLikeWebAppUrl(url), true);
+  assert.strictEqual(SM.looksLikeWebAppUrl('  ' + url + '  '), true);   // pasted with whitespace
+});
+
+test('web app link: everything else is refused', () => {
+  const bad = [
+    'https://script.google.com/macros/s/AKfycbx123/dev',                       // the editor's test link
+    'https://docs.google.com/spreadsheets/d/AKfycbx123/edit',                  // the Sheet itself
+    'http://script.google.com/macros/s/AKfycbx123/exec',                       // not https
+    'https://script.google.com/macros/s/AKfycbx123/exec/',                     // trailing slash
+    'https://script.google.com/macros/s/AKfycbx123/exec?key=12345678',         // link with the key on it
+    'https://script.googleusercontent.com/macros/echo?user_content_key=abc',   // where /exec redirects to
+    'https://script.google.com/macros/s//exec',                                // no deployment id
+    'AKfycbx123', '', '   ', null, undefined,
+  ];
+  bad.forEach((x) => assert.strictEqual(SM.looksLikeWebAppUrl(x), false, String(x)));
+});
+
+test('a new pairing key is always 8 digits', () => {
+  assert.strictEqual(SM.newPairingKey(() => 0), '10000000');              // the bottom of the range
+  assert.strictEqual(SM.newPairingKey(() => 0.9999999999), '99999999');   // and the top
+  for (let i = 0; i < 2000; i++) {
+    assert.match(SM.newPairingKey(Math.random), /^\d{8}$/);
+  }
+});
