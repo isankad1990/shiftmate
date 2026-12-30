@@ -95,7 +95,11 @@ licensing → **M6e** hand-over. One milestone at a time.
 - `PIN_SALT` replaces the pairing key as the `pinHash` salt, so **no device stores the key**, and
   `Change pairing key…` rotates both.
 - A 1.0.x tablet keeps working (legacy GET + key-signed POST) and claims its own registration.
-- **Done when:** 71 backend tests, 111 app unit tests and 77 Playwright tests pass (they do), and the
+- Migration fix from the real Sheet (31 Dec 2026): a heartbeat adopts the name-keyed Tablet status row
+  a pre-M6 tablet wrote, deletes the stale blank-id row when both exist, and *Set up / repair* heals a
+  Sheet already in that state; the offline alert ignores stale rows; the Devices tab is rewritten on
+  every heartbeat. `docs/DEPLOY.md` §5a.
+- **Done when:** 82 backend tests, 111 app unit tests and 77 Playwright tests pass (they do), and the
   emulator run is repeated from `docs/DEPLOY.md` §4.8.
 
 ## M6-hand-over — the real tablet (unchanged from the original M6 list)

@@ -420,6 +420,108 @@ var SM = (function () {
     });
   }
 
+  // ------------------------------------------------------------------ Tablet status rows
+  /**
+   * Which Tablet status row a heartbeat belongs in, what to write there, and which rows are stale
+   * leftovers to delete.
+   *
+   *   rows:  [{ row, name, deviceId, alertedFor }] — the data rows with their 1-based sheet row
+   *   entry: { name, deviceId, kind, lastSeen, pending, oldest, persisted, version }
+   *   ->     { row: <sheet row, or 0 to append>, values: [9 cells], deleteRows: [desc], adopted }
+   *
+   * A device that has an id owns the row carrying that id. **If no row carries it yet, it adopts
+   * the row with the same Device name and no id** — the row a pre-M6 tablet wrote, which was keyed
+   * by name alone — and fills in Device type and Device id, rather than appending a second row for
+   * the same tablet.
+   *
+   * *(Isanka, 31 Dec 2026 — found in the real Sheet after deploying v6.)* Without the adoption the
+   * Tablet status tab grew two rows for "Emulator tablet": the pre-M6 one, frozen at its last
+   * pre-upgrade heartbeat, and the new D1 one. A frozen row is not harmless — it goes on looking
+   * like a tablet that has been offline for hours, which is what `offlineAlertRows` has to ignore.
+   *
+   * If BOTH exist, the id row wins and the blank one is deleted, so a Sheet already in that state
+   * heals itself on the next heartbeat (and on *Set up / repair*, which does not wait for one).
+   * Deletions come back highest-first, and are applied AFTER the write so no index shifts under it.
+   */
+  function tabletStatusRow(rows, entry) {
+    var list = rows || [];
+    var id = String(entry.deviceId || '');
+    var name = String(entry.name || '');
+    var kind = String(entry.kind || '') === 'manager' ? 'Manager device' : 'Shop tablet';
+    var byId = null, byName = null, blanks = [];
+    list.forEach(function (r) {
+      var rid = String(r.deviceId || '');
+      if (id && rid === id && !byId) byId = r;
+      if (String(r.name) === name) {
+        if (!byName) byName = r;
+        // only a pre-M6 SHOP tablet ever wrote a row with no id, so only a shop tablet may adopt one
+        if (!rid && kind === 'Shop tablet') blanks.push(r);
+      }
+    });
+
+    var target = null, deleteRows = [], adopted = false;
+    if (id) {
+      if (byId) {
+        target = byId;
+        deleteRows = blanks;                       // the pre-M6 row this device has already replaced
+      } else if (blanks.length) {
+        target = blanks[0];                        // adopt it, rather than appending a second row
+        adopted = true;
+        deleteRows = blanks.slice(1);
+      }
+    } else {
+      target = byName;        // no registry row of its own: keyed by name, exactly as before M6-0
+    }
+
+    return {
+      row: target ? target.row : 0,
+      adopted: adopted,
+      deleteRows: deleteRows.map(function (r) { return r.row; })
+        .sort(function (a, b) { return b - a; }),
+      values: [name, entry.lastSeen, Number(entry.pending) || 0,
+               entry.oldest ? entry.oldest : '',
+               entry.persisted ? 'Yes' : 'No', String(entry.version || ''),
+               target ? (target.alertedFor || '') : '',       // keep whatever it has been alerted for
+               kind, id],
+    };
+  }
+
+  /**
+   * Rows that are leftovers: no Device id, but another row has an id for the same Device name.
+   * The device moved to the id row, so this one can never be written to again — and must not be
+   * read as a tablet that has gone quiet.
+   */
+  function staleStatusRows(rows) {
+    var named = {};
+    (rows || []).forEach(function (r) { if (String(r.deviceId || '')) named[String(r.name)] = true; });
+    return (rows || []).filter(function (r) {
+      return !String(r.deviceId || '') && named[String(r.name)];
+    }).map(function (r) { return r.row; }).sort(function (a, b) { return b - a; });
+  }
+
+  /**
+   * Which Tablet status rows are due an "offline" email (`tick`, 7 am–7 pm).
+   *
+   * rows: [{ row, name, deviceId, kind, lastSeen: Date, alertedFor }]
+   *
+   * Three things are never alerted for: a **stale** pre-M6 leftover (it is frozen by definition,
+   * not offline), a **manager device** (a phone being off at 9 pm is not an incident), and a row
+   * already alerted for that exact `lastSeen` — which is how the alert stays one email per silence
+   * rather than one every fifteen minutes.
+   */
+  function offlineAlertRows(rows, now, offlineHours) {
+    var stale = {};
+    staleStatusRows(rows).forEach(function (r) { stale[r] = true; });
+    var hours = Number(offlineHours) > 0 ? Number(offlineHours) : 2;
+    return (rows || []).filter(function (r) {
+      if (stale[r.row]) return false;
+      if (String(r.kind || '') === 'Manager device') return false;
+      if (!isDate(r.lastSeen)) return false;
+      if ((Number(now) - r.lastSeen.getTime()) / 36e5 < hours) return false;
+      return String(r.alertedFor || '') !== r.lastSeen.toISOString();
+    }).map(function (r) { return r.row; });
+  }
+
   // ------------------------------------------------------------------ PIN rules
   /**
    * Manager PINs are 6 digits, staff PINs 4 — and a manager clocks in and out with the same
@@ -681,6 +783,8 @@ var SM = (function () {
     activeDevices: activeDevices, nextDeviceId: nextDeviceId, findDevice: findDevice,
     canRegisterTablet: canRegisterTablet, canRegisterManagerDevice: canRegisterManagerDevice,
     renderDevices: renderDevices,
+    tabletStatusRow: tabletStatusRow, staleStatusRows: staleStatusRows,
+    offlineAlertRows: offlineAlertRows,
     pinRules: pinRules, pinUsable: pinUsable, pinShape: pinShape, verifyPin: verifyPin,
     isLocked: isLocked, lockedMsLeft: lockedMsLeft, recordFailure: recordFailure,
     clearFailures: clearFailures, registerAttempt: registerAttempt, pruneLocks: pruneLocks,

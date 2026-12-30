@@ -393,6 +393,32 @@ the Sheet's Tablet status row for it has a fresh *Last seen*.
 
 ---
 
+## 5a. The Devices and Tablet status tabs after the M6-0 upgrade
+
+**Both tabs keep themselves up to date.** ShiftMate rewrites the **Devices** tab every time a device
+reports in — about every five minutes from an idle tablet — so *Last seen* and *App version* there are
+live. **ShiftMate › Devices › Show devices** is only for looking now; you never have to run it to make
+the tab correct. (Up to and including the first v6 deployment it *was* menu-refreshed, which is how the
+tab came to sit there with two empty columns.)
+
+**Tablet status heals itself.** A tablet that heartbeat before M6-0 wrote a row keyed by its Device
+name, with no Device type and no Device id. The first M6 heartbeat **adopts that row** and fills the
+two columns in. If your Sheet already has *two* rows for the same tablet — one frozen with blank
+Device type/Device id, one live with `D1` — then:
+
+- the next heartbeat deletes the stale one by itself, and
+- **ShiftMate › Set up / repair sheets and timers** does it immediately, without waiting for one.
+
+Run the repair after pasting this version, and check Tablet status has **one** row per device with
+Device type and Device id filled in.
+
+> A stale row is not cosmetic: before this fix it was hours old by definition, so the 7 am–7 pm offline
+> check read it as a tablet that had gone missing and would have emailed you once about a tablet that
+> was working perfectly well. Rows with no Device id are now ignored by that check whenever another row
+> carries an id for the same name.
+
+---
+
 ## 6. After the tablet has upgraded to 1.1.x: turn the legacy path off
 
 Up to and including `1.0.0-rc3` the tablet signed its POSTs with the pairing key in the body and read the
@@ -428,6 +454,9 @@ The plain health check (`GET ?key=…`) keeps working either way, because *Set w
 | Netlify asks the tablet to log in | The project is private for production as well as previews: §3a, *Applies to: Previews only*. |
 | A "Powered by Netlify" badge in the corner | §3c — turn it off if this Free team can, and remember the cached `index.html` keeps it until the next `APP_VERSION`. |
 | `openShifts` missing from `bootstrap` | Step 1: *Manage deployments › Edit › New version* was skipped. |
+| Two Tablet status rows for one tablet, one frozen with blank Device type/Device id | A Sheet that heartbeat between the first v6 deployment and this version. The next heartbeat heals it; **Set up / repair** heals it now (§5a). |
+| Devices shows a device but Last seen / App version are empty | It has not reported in since it was registered. From the first v6 deployment the tab was only refreshed by the menu; since this version it is rewritten on every heartbeat (§5a). |
+| An offline-alert email about a tablet that is plainly working | A stale blank-id Tablet status row (§5a). Run **Set up / repair**; the check now ignores such rows. |
 | The tablet keeps the old version after a deploy | §3b: `cache-control: no-cache` on `sw.js` and `js/version.js` — and did `APP_VERSION` change? |
 | "Could not reach that link" during setup | The link must start `https://script.google.com/macros/s/` and end `/exec` — not `/dev`, not the Sheet URL. |
 | A clock warning on the Manager panel | The emulator's date/time is wrong. Fix it in Android settings, or taps are recorded at the wrong time. |

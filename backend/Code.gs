@@ -54,8 +54,10 @@ var TAB_HEAD = ['Device', 'Last seen', 'Waiting to send', 'Oldest waiting', 'Sto
                 'App version', 'Alerted for', 'Device type', 'Device id'];
 var DEV_HEAD = ['Device id', 'Type', 'Name', 'For (employee)', 'Connected', 'Last seen',
                 'App version', 'Status', 'Pre-token'];
-var DEVICES_NOTE = 'A view of the device registry, rewritten by ShiftMate. Editing this tab ' +
-  'changes nothing — use ShiftMate › Devices › Remove a device… to revoke one.';
+var DEVICES_NOTE = 'A view of the device registry. ShiftMate rewrites it each time a device reports in, ' +
+  'so Last seen and App version here are live — about every 5 minutes from an idle tablet.\n\n' +
+  'Editing this tab changes nothing: the registry itself is kept in the script, not here. To remove ' +
+  'a device use ShiftMate › Devices › Remove a device…';
 // 'Tablet time' is the LAST column on purpose: it was added in M5b and the columns before it
 // must not move (the owner's Sheet, the report and every doc name them by position).
 var LOG_HEAD = ['event_id', 'Employee ID', 'Employee', 'Action', 'Time', 'Received', 'Device',
@@ -145,6 +147,7 @@ function setup() {
   var dev = mk(T.dev, DEV_HEAD);
   dev.getRange(1, 1).setNote(DEVICES_NOTE);
   dev.setColumnWidths(1, DEV_HEAD.length, 150);
+  dev.getRange('E:F').setNumberFormat(TIME_FMT);     // set once here, not on every heartbeat
   ['Sheet1'].forEach(function (n) { var s = ss.getSheetByName(n); if (s && ss.getSheets().length > 1 && s.getLastRow() === 0) ss.deleteSheet(s); });
 
   var props = PropertiesService.getScriptProperties();
@@ -166,6 +169,9 @@ function setup() {
   if (!props.getProperty('MANAGER_DEVICE_LIMIT')) props.setProperty('MANAGER_DEVICE_LIMIT', '5');
   if (!props.getProperty('LEGACY_KEY_POSTS')) props.setProperty('LEGACY_KEY_POSTS', 'on');
   renderDevicesTab_();
+  // a Sheet that heartbeat before this fix has two rows for the same tablet: heal it now rather
+  // than making the owner wait for the next heartbeat to do it
+  healTabletStatus_();
   // timers: remove ours, then add them once
   ScriptApp.getProjectTriggers().forEach(function (t) {
     if (['tick', 'onEditInstalled'].indexOf(t.getHandlerFunction()) >= 0) ScriptApp.deleteTrigger(t);
@@ -299,14 +305,21 @@ function changePairingKey() {
 }
 
 // ====================================================================== devices
-/** Rewrite the Devices tab from the registry. A view: the script property is the truth. */
+/**
+ * Rewrite the Devices tab from the registry. A view: the script property is the truth.
+ *
+ * Called on every heartbeat as well as from the menu, so that Last seen and App version are live
+ * rather than only correct after someone runs *Show devices* (Isanka, 31 Dec 2026 — they stayed
+ * empty through two syncs). It is two Sheets calls on a tab with a handful of rows, next to the
+ * Time log read that the same request is already doing, so the cost does not show. The column
+ * formats are set once by Set up / repair instead of here.
+ */
 function renderDevicesTab_() {
   var sh = sheet_(T.dev);
   if (!sh) return;
   var rows = SM.renderDevices(devices_(), new Date());
   if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, DEV_HEAD.length).clearContent();
   if (rows.length) sh.getRange(2, 1, rows.length, DEV_HEAD.length).setValues(rows);
-  sh.getRange(2, 5, Math.max(rows.length, 1), 2).setNumberFormat(TIME_FMT);
 }
 
 function showDevices() {
@@ -317,8 +330,9 @@ function showDevices() {
   SpreadsheetApp.getUi().alert('Devices\n\n' +
     'Shop tablet: ' + (tablets.length ? tablets[0].name + (tablets[0].legacy ? ' (old app, no token yet)' : '') : 'none connected') + '\n' +
     'Manager devices: ' + managers.length + ' of ' + managerDeviceLimit_() + '\n\n' +
-    'The Devices tab now shows them all. It is a view — to remove one, use ' +
-    'ShiftMate › Devices › Remove a device…');
+    'The Devices tab shows them all, and ShiftMate keeps it up to date by itself every time a ' +
+    'device reports in — this menu item is only here for when you want to look now. It is a view: ' +
+    'to remove a device, use ShiftMate › Devices › Remove a device…');
 }
 
 /**
@@ -848,29 +862,57 @@ function touchDevice_(device, st) {
     device.pending = Number(st.pending) || 0;
   }
   saveDevice_(device);
+  renderDevicesTab_();              // the view is live, not menu-refreshed
+}
+
+/** Make sure a tab is at least `n` columns wide, for a Sheet repaired later than it was deployed. */
+function ensureColumns_(sh, n) {
+  if (sh.getMaxColumns() < n) sh.insertColumnsAfter(sh.getMaxColumns(), n - sh.getMaxColumns());
+}
+
+/** The Tablet status data rows, as SM.tabletStatusRow and SM.offlineAlertRows want them. */
+function tabletStatusRows_(sh) {
+  var n = sh.getLastRow() - 1;
+  if (n < 1) return [];
+  var width = Math.min(TAB_HEAD.length, sh.getMaxColumns());
+  return sh.getRange(2, 1, n, width).getValues().map(function (r, i) {
+    return { row: i + 2, name: String(r[0] || ''), lastSeen: r[1] instanceof Date ? r[1] : null,
+             alertedFor: r[6] || '', kind: String(r[7] || ''), deviceId: String(r[8] || '') };
+  }).filter(function (r) { return r.name; });
 }
 
 /**
- * The Tablet status row for this device. Device type and Device id are the appended columns;
- * a row is matched by id for a device that has one, and by name for an rc3 tablet.
+ * The Tablet status row for this device.
+ *
+ * Which row, and what to clean up, is decided by SM.tabletStatusRow — including adopting the
+ * name-keyed row a pre-M6 tablet wrote instead of appending a second row for the same tablet.
+ * This function only applies the answer: write, then delete the leftovers (highest row first, so
+ * nothing shifts under the row just written).
  */
 function heartbeat_(name, st, now, device) {
   var sh = sheet_(T.tab);
-  var vals = sh.getDataRange().getValues();
-  var kind = device && device.kind === 'manager' ? 'Manager device' : 'Shop tablet';
-  var id = (device && device.id) || '';
-  var row = [name, now, Number(st.pending) || 0, st.oldest ? new Date(st.oldest) : '',
-             st.persisted ? 'Yes' : 'No', String(st.version || ''), '', kind, id];
-  for (var i = 1; i < vals.length; i++) {
-    var sameId = id && String(vals[i][8]) === id;
-    var sameName = !id && vals[i][0] === name;
-    if (sameId || sameName) {
-      row[6] = vals[i][6];                                  // keep "Alerted for"
-      sh.getRange(i + 1, 1, 1, row.length).setValues([row]);
-      return;
-    }
-  }
-  sh.appendRow(row);
+  ensureColumns_(sh, TAB_HEAD.length);
+  var plan = SM.tabletStatusRow(tabletStatusRows_(sh), {
+    name: name, deviceId: (device && device.id) || '', kind: device && device.kind,
+    lastSeen: now, pending: st.pending, oldest: st.oldest ? new Date(st.oldest) : '',
+    persisted: st.persisted, version: st.version,
+  });
+  if (plan.row) sh.getRange(plan.row, 1, 1, TAB_HEAD.length).setValues([plan.values]);
+  else sh.appendRow(plan.values);
+  plan.deleteRows.forEach(function (r) { sh.deleteRow(r); });
+}
+
+/**
+ * Delete Tablet status rows that a device has already moved off: no Device id, but another row
+ * carries an id for the same name. A heartbeat heals this by itself, but *Set up / repair* should
+ * not make the owner wait five minutes to see one row where there were two.
+ */
+function healTabletStatus_() {
+  var sh = sheet_(T.tab);
+  if (!sh) return 0;
+  var stale = SM.staleStatusRows(tabletStatusRows_(sh));
+  stale.forEach(function (r) { sh.deleteRow(r); });          // highest first: no index shifts
+  return stale.length;
 }
 
 // ====================================================================== manager edits
@@ -1016,26 +1058,29 @@ function failureAlert_(week, err, now) {
   sheet_(T.rep).appendRow([week, '', 'ALERTED', now, s.emails.join(', '), '', 'Failure alert sent']);
 }
 
+/**
+ * Email about a tablet that has gone quiet. Which rows qualify is SM.offlineAlertRows' decision -
+ * it skips manager devices, rows already alerted for that same Last seen, and **stale pre-M6
+ * leftovers**, which are frozen by definition and would otherwise raise a false alarm about a
+ * tablet that is working perfectly well (found in the real Sheet, 31 Dec 2026).
+ */
 function tabletCheck_(now) {
   var hh = Number(Utilities.formatDate(now, TZ, 'H'));
   if (hh < ALERT_HOURS[0] || hh >= ALERT_HOURS[1]) return;
   var s = settings_();
+  if (!s.emails.length) return;
   var sh = sheet_(T.tab);
-  var vals = sh.getDataRange().getValues();
-  for (var i = 1; i < vals.length; i++) {
-    var last = vals[i][1];
-    if (!(last instanceof Date)) continue;
-    // Only the shop tablet. A manager's phone being off is not an incident; the shop tablet being
-    // off is. (Column H is the appended Device type; an rc3 row has nothing there and counts.)
-    if (String(vals[i][7]) === 'Manager device') continue;
-    var stamp = last.toISOString();
-    if ((now - last) / 36e5 < s.offlineHours || vals[i][6] === stamp || !s.emails.length) continue;
+  var rows = tabletStatusRows_(sh);
+  var byRow = {};
+  rows.forEach(function (r) { byRow[r.row] = r; });
+  SM.offlineAlertRows(rows, now, s.offlineHours).forEach(function (rowNo) {
+    var r = byRow[rowNo];
     MailApp.sendEmail(s.emails.join(','), s.shopName + ' — ShiftMate tablet is offline',
-      'The ShiftMate tablet "' + vals[i][0] + '" has not been in touch since ' +
-      Utilities.formatDate(last, TZ, 'EEE d MMM h:mm a') + '.\n\nStaff can keep using it — taps are saved on the tablet ' +
+      'The ShiftMate tablet "' + r.name + '" has not been in touch since ' +
+      Utilities.formatDate(r.lastSeen, TZ, 'EEE d MMM h:mm a') + '.\n\nStaff can keep using it — taps are saved on the tablet ' +
       'and sent when it reconnects. Please check the shop Wi-Fi and that the tablet is on and charging.');
-    sh.getRange(i + 1, 7).setValue(stamp);
-  }
+    sh.getRange(rowNo, 7).setValue(r.lastSeen.toISOString());
+  });
 }
 
 // ====================================================================== reports

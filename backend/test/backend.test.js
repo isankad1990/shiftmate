@@ -873,3 +873,191 @@ test('taps are the only write a device can make with nothing but its token', () 
   assert.strictEqual(SM.OPS.events.key, false);
   deepEq(SM.OPS.events.kinds, ['shop_tablet']);
 });
+
+// ========================================= M6-0: adopting a pre-M6 Tablet status row
+// Found in the real Sheet on 31 Dec 2026, with backend v6 deployed and the app still on rc3: the
+// Tablet status tab grew a SECOND row for "Emulator tablet" because the heartbeat matched rows by
+// Device id and the pre-M6 row has none. The older row then sat frozen at its last pre-upgrade
+// heartbeat — which the offline alert reads as a tablet that has been missing for hours.
+
+/**
+ * A Tablet status tab, as the three things heartbeat_ actually does to one: write a row, append a
+ * row, delete a row. The decision under test is SM.tabletStatusRow's; this only applies it, the
+ * same way Code.gs does, so "one row results" is a claim about the sheet and not about the plan.
+ */
+function statusSheet(rows) {
+  const grid = rows.map((r) => r.slice());
+  return {
+    rows: () => grid.map((r, i) => ({
+      row: i + 2, name: String(r[0] || ''), lastSeen: r[1] instanceof Date ? r[1] : null,
+      alertedFor: r[6] || '', kind: String(r[7] || ''), deviceId: String(r[8] || ''),
+    })).filter((r) => r.name),
+    apply(plan) {
+      if (plan.row) grid[plan.row - 2] = plan.values.slice();
+      else grid.push(plan.values.slice());
+      plan.deleteRows.forEach((r) => grid.splice(r - 2, 1));
+      return this;
+    },
+    grid: () => grid,
+  };
+}
+
+const beat = (over = {}) => Object.assign(
+  { name: 'Emulator tablet', deviceId: 'D1', kind: 'shop_tablet',
+    lastSeen: new Date('2026-12-31T01:16:41.000Z'), pending: 0, oldest: '',
+    persisted: true, version: '1.1.0-rc1' }, over);
+
+test('a pre-M6 row (name only, the old 7 columns) is adopted, so ONE row results', () => {
+  // exactly what the real Sheet held: one row written before M6, no Device type, no Device id
+  const sheet = statusSheet([
+    ['Emulator tablet', new Date('2026-12-30T08:31:17.000Z'), 0, '', 'Yes', '1.0.0-rc3', ''],
+  ]);
+  const plan = SM.tabletStatusRow(sheet.rows(), beat());
+  deepEq(plan.row, 2, 'it writes into the row that is already there');
+  deepEq(plan.adopted, true);
+  deepEq(plan.deleteRows, []);
+
+  const grid = sheet.apply(plan).grid();
+  assert.strictEqual(grid.length, 1, 'one row, not two');
+  assert.strictEqual(grid[0][0], 'Emulator tablet');
+  assert.strictEqual(grid[0][7], 'Shop tablet', 'Device type filled in');
+  assert.strictEqual(grid[0][8], 'D1', 'Device id filled in');
+  assert.strictEqual(grid[0][5], '1.1.0-rc1', 'and the new app version');
+  assert.strictEqual(grid[0][1].toISOString(), '2026-12-31T01:16:41.000Z');
+});
+
+test('a Sheet that already has both rows heals to the id row, keeping it', () => {
+  // the state Isanka's Sheet is in now: row 2 frozen and blank, row 3 live with D1
+  const sheet = statusSheet([
+    ['Emulator tablet', new Date('2026-12-30T08:31:17.000Z'), 0, '', 'Yes', '1.0.0-rc3', ''],
+    ['Emulator tablet', new Date('2026-12-31T01:16:41.000Z'), 0, '', 'Yes', '1.1.0-rc1', '',
+     'Shop tablet', 'D1'],
+  ]);
+  const plan = SM.tabletStatusRow(sheet.rows(), beat({ lastSeen: new Date('2026-12-31T02:00:00.000Z') }));
+  deepEq(plan.row, 3, 'the id row wins');
+  deepEq(plan.deleteRows, [2], 'and the stale blank row goes');
+
+  const grid = sheet.apply(plan).grid();
+  assert.strictEqual(grid.length, 1);
+  assert.strictEqual(grid[0][8], 'D1');
+  assert.strictEqual(grid[0][1].toISOString(), '2026-12-31T02:00:00.000Z');
+});
+
+test('deleting the stale row after writing cannot shift the row just written', () => {
+  // three blank leftovers above the id row: the deletes come back highest-first for that reason
+  const sheet = statusSheet([
+    ['Emulator tablet', new Date('2026-12-28T08:00:00.000Z'), 0, '', 'Yes', '1.0.0-rc1', ''],
+    ['Emulator tablet', new Date('2026-12-29T08:00:00.000Z'), 0, '', 'Yes', '1.0.0-rc2', ''],
+    ['Emulator tablet', new Date('2026-12-30T08:31:17.000Z'), 0, '', 'Yes', '1.0.0-rc3', ''],
+    ['Emulator tablet', new Date('2026-12-31T01:16:41.000Z'), 0, '', 'Yes', '1.1.0-rc1', '',
+     'Shop tablet', 'D1'],
+  ]);
+  const plan = SM.tabletStatusRow(sheet.rows(), beat({ lastSeen: new Date('2026-12-31T03:00:00.000Z') }));
+  deepEq(plan.deleteRows, [4, 3, 2], 'highest first');
+  const grid = sheet.apply(plan).grid();
+  assert.strictEqual(grid.length, 1);
+  assert.strictEqual(grid[0][1].toISOString(), '2026-12-31T03:00:00.000Z',
+    'the written row survived the deletions below it');
+});
+
+test('a tablet with no row at all appends one; a second device does not touch the first', () => {
+  const sheet = statusSheet([]);
+  const first = SM.tabletStatusRow(sheet.rows(), beat());
+  deepEq(first.row, 0, '0 means append');
+  sheet.apply(first);
+
+  const phone = SM.tabletStatusRow(sheet.rows(),
+    beat({ name: 'Manager phone', deviceId: 'D2', kind: 'manager' }));
+  deepEq(phone.row, 0);
+  const grid = sheet.apply(phone).grid();
+  assert.strictEqual(grid.length, 2);
+  assert.strictEqual(grid[0][8], 'D1');
+  assert.strictEqual(grid[1][7], 'Manager device');
+  assert.strictEqual(grid[1][8], 'D2');
+});
+
+test('only a shop tablet may adopt a blank row — a manager device never does', () => {
+  // a blank row can only have been written by a pre-M6 tablet, and those were all shop tablets
+  const sheet = statusSheet([
+    ['Emulator tablet', new Date('2026-12-30T08:31:17.000Z'), 0, '', 'Yes', '1.0.0-rc3', ''],
+  ]);
+  const plan = SM.tabletStatusRow(sheet.rows(),
+    beat({ name: 'Emulator tablet', deviceId: 'D2', kind: 'manager' }));
+  deepEq(plan.row, 0, 'it appends instead');
+  deepEq(plan.deleteRows, []);
+  assert.strictEqual(sheet.apply(plan).grid().length, 2);
+});
+
+test('"Alerted for" survives being adopted, so one silence is still one email', () => {
+  const stamp = '2026-12-30T08:31:17.000Z';
+  const sheet = statusSheet([
+    ['Emulator tablet', new Date(stamp), 0, '', 'Yes', '1.0.0-rc3', stamp],
+  ]);
+  const plan = SM.tabletStatusRow(sheet.rows(), beat());
+  assert.strictEqual(plan.values[6], stamp);
+});
+
+test('a tablet with no registry row of its own is still keyed by name, as before M6-0', () => {
+  // the one case the old rule still covers: a key-signed POST that could not adopt a registry row
+  const sheet = statusSheet([
+    ['Emulator tablet', new Date('2026-12-30T08:31:17.000Z'), 0, '', 'Yes', '1.0.0-rc3', ''],
+  ]);
+  const plan = SM.tabletStatusRow(sheet.rows(), beat({ deviceId: '' }));
+  deepEq(plan.row, 2);
+  deepEq(plan.adopted, false, 'there is no id to fill in');
+  assert.strictEqual(sheet.apply(plan).grid().length, 1);
+});
+
+// ------------------------------------------------------------------ the stale rows
+test('a blank row is stale only once another row carries an id for that name', () => {
+  const beforeUpgrade = [{ row: 2, name: 'Emulator tablet', deviceId: '' }];
+  deepEq(SM.staleStatusRows(beforeUpgrade), [], 'this IS the live row for an rc3 tablet');
+
+  const both = beforeUpgrade.concat([{ row: 3, name: 'Emulator tablet', deviceId: 'D1' }]);
+  deepEq(SM.staleStatusRows(both), [2]);
+
+  // a different tablet's blank row is not stale just because some other device has an id
+  const other = both.concat([{ row: 4, name: 'Back room tablet', deviceId: '' }]);
+  deepEq(SM.staleStatusRows(other), [2]);
+});
+
+// ------------------------------------------------------------------ the offline alert
+// "Can tick()'s offline alert fire for a blank-id row like row 2? It must not."
+test('the offline alert never fires for a stale pre-M6 row, however old it looks', () => {
+  const now = Date.UTC(2026, 11, 31, 3, 0, 0);
+  const rows = [
+    // frozen 18 hours ago, no Device type, no Device id: the row Isanka's Sheet is holding
+    { row: 2, name: 'Emulator tablet', deviceId: '', kind: '',
+      lastSeen: new Date('2026-12-30T08:31:17.000Z'), alertedFor: '' },
+    // and the real one, which reported in minutes ago
+    { row: 3, name: 'Emulator tablet', deviceId: 'D1', kind: 'Shop tablet',
+      lastSeen: new Date('2026-12-31T02:50:00.000Z'), alertedFor: '' },
+  ];
+  deepEq(SM.offlineAlertRows(rows, now, 2), [], 'no email: the tablet is working perfectly well');
+});
+
+test('the same row with no id row beside it IS alerted for — it is a real rc3 tablet gone quiet', () => {
+  const now = Date.UTC(2026, 11, 31, 3, 0, 0);
+  const rows = [{ row: 2, name: 'Emulator tablet', deviceId: '', kind: '',
+                  lastSeen: new Date('2026-12-30T08:31:17.000Z'), alertedFor: '' }];
+  deepEq(SM.offlineAlertRows(rows, now, 2), [2]);
+});
+
+test('the offline alert: quiet for less than the window, manager devices, and once per silence', () => {
+  const now = Date.UTC(2026, 11, 31, 3, 0, 0);
+  const quiet = new Date(now - 3 * 36e5);
+  const recent = new Date(now - 30 * 60 * 1000);
+  const rows = [
+    { row: 2, name: 'Shop tablet', deviceId: 'D1', kind: 'Shop tablet', lastSeen: quiet, alertedFor: '' },
+    { row: 3, name: 'Back room', deviceId: 'D3', kind: 'Shop tablet', lastSeen: recent, alertedFor: '' },
+    { row: 4, name: 'Manager phone', deviceId: 'D2', kind: 'Manager device', lastSeen: quiet, alertedFor: '' },
+    { row: 5, name: 'Old tablet', deviceId: 'D4', kind: 'Shop tablet', lastSeen: quiet,
+      alertedFor: quiet.toISOString() },
+    { row: 6, name: 'Never seen', deviceId: 'D5', kind: 'Shop tablet', lastSeen: null, alertedFor: '' },
+  ];
+  deepEq(SM.offlineAlertRows(rows, now, 2), [2],
+    'only the shop tablet that has been quiet past the window and not yet been alerted for');
+  // a longer window forgives it; a shorter one catches the half-hour gap too
+  deepEq(SM.offlineAlertRows(rows, now, 4), []);
+  deepEq(SM.offlineAlertRows(rows, now, 0.25), [2, 3]);
+});

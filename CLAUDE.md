@@ -51,7 +51,7 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
 - Do not change the API (`docs/API.md`) without updating both sides and the tests.
 
 ## Commands
-- Backend logic tests: `node --test backend/test/*.test.js`  (71 tests, all must pass)
+- Backend logic tests: `node --test backend/test/*.test.js`  (82 tests, all must pass)
 - App unit tests: `node --test tests/*.test.js`  (111 tests)
 - Report formula check (optional, needs LibreOffice recalc script): `RECALC_PY=/path/recalc.py python3 backend/test/validate_report_xlsx.py`
 - App end-to-end tests: `npx playwright test` (Chromium, one worker) against the fake Apps Script in
@@ -99,6 +99,12 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
   working and claims its own registration (`claimTablet`). The Sheet gained a **Devices** tab and the
   properties `PIN_SALT`, `DEVICE_PEPPER`, `MANAGER_DEVICE_LIMIT`, `LEGACY_KEY_POSTS`.
   Note: the **ShiftMate admin door now needs Wi-Fi** — a manager's own PIN still opens the panel offline.
+- **M6-0 migration fix (31 Dec 2026), from the real Sheet with v6 deployed and the app still rc3:** a
+  heartbeat now **adopts** the name-keyed Tablet status row a pre-M6 tablet wrote instead of appending a
+  second one, deletes the stale blank-id row when both exist, and *Set up / repair* heals a Sheet that is
+  already in that state. The offline alert ignores stale blank-id rows - it would have sent one false
+  "tablet is offline" email per frozen row. The **Devices** tab is now rewritten on every heartbeat, so
+  Last seen and App version are live rather than menu-refreshed. See `docs/DEPLOY.md` §5a.
 - **Next:** Isanka repastes `Logic.gs` + `Code.gs` (and `Report.gs` if it changed), deploys a new version,
   runs **ShiftMate › Set up / repair** (it adds the Devices tab, the two Tablet status columns, `PIN_SALT`
   and the pepper), re-drops `app/` on Netlify, then repeats `docs/DEPLOY.md` §3a/§3c and §4.8 — including

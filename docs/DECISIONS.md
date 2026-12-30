@@ -464,6 +464,43 @@ The plan is `docs/M6-PLAN.md`; these are the decisions that came out of building
   `backend/test/backend.test.js` now has a one-line `plain()` helper for the functions that return
   objects. Same realm problem as the note under "Code and tests", met from the other side.
 
+## Adopting the pre-M6 Tablet status rows (M6-0, 31 Dec 2026)
+
+Found by Isanka with backend v6 deployed and the tablet still on `1.0.0-rc3`.
+
+- **A heartbeat adopts the name-keyed row a pre-M6 tablet wrote; it does not append a second one.**
+  *(Isanka, M6-0 — found in the real Sheet.)* `heartbeat_` matched rows by Device id, and a pre-M6
+  row has no Device id, so "Emulator tablet" ended up with two rows: the old one frozen at its last
+  pre-upgrade heartbeat, and a new `D1` one. The rule is now: the id row if there is one, otherwise
+  the row with the same Device name and a blank id — filling in Device type and Device id. Only a
+  shop tablet may adopt a blank row, because only a pre-M6 shop tablet ever wrote one.
+- **If both rows exist, the id row wins and the blank one is deleted**, so a Sheet already in that
+  state heals on its next heartbeat. *Set up / repair* does the same clean-up without waiting for
+  one, which is what makes a broken Sheet one menu run away from being right.
+- **A frozen row is not harmless: the offline alert would have fired for it.** The old
+  `tabletCheck_` skipped only `Device type === 'Manager device'`; a blank-id row passed that test,
+  was hours stale by definition, and had no *Alerted for* stamp — so it would have sent exactly one
+  false "ShiftMate tablet is offline" email naming a tablet that was working perfectly well. The
+  alert decision is now `SM.offlineAlertRows`, which skips stale rows outright, and
+  `backend/test/backend.test.js` pins it both ways: stale with an id row beside it is never alerted
+  for, and the same row with **no** id row beside it still is — because then it really is an rc3
+  tablet that has gone quiet.
+- **The row decision is pure (`SM.tabletStatusRow`), and the test applies it to an array.** The
+  three things `heartbeat_` does to the sheet — write a row, append a row, delete a row — are six
+  lines either way, so the test drives the real decision and simulates only the applying. That is
+  the difference between this and a second guess at the rules, which would be a test that agrees
+  with itself.
+- **Deletions are applied after the write, highest row first.** Deleting a row above the one just
+  written is safe (the data moves up with it); doing it the other way round would write into the
+  wrong row. Pinned by a test with three leftover rows above the live one.
+- **The Devices tab is rewritten on every heartbeat, not only from the menu.** *(Isanka, M6-0 —
+  Last seen and App version stayed empty through two syncs and filled only after Show devices.)*
+  It is two Sheets calls on a tab with a handful of rows, inside a request that is already reading
+  the Time log, so the cost does not show; and a view that is only right after someone remembers to
+  refresh it is worse than no view. The column formats are set once by *Set up / repair* instead of
+  on every render, and the tab's own note now says the tab is live.
+
+
 ## Code and tests
 
 - **Plain scripts with a `module.exports` footer, like `Logic.gs`** — no framework, no build step,
