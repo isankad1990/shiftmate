@@ -42,9 +42,24 @@ Work one milestone at a time. At the end of each: run the tests, summarise what 
 
 ### M5b — the real deployment (Isanka, by hand)
 - Follow `docs/DEPLOY.md`: paste the backend, *Manage deployments › Edit › New version*, check `bootstrap`
-  in a browser, drag `app/` onto the existing Netlify site, check `_headers`, turn off the Netlify toolbar.
+  in a browser, drag `app/` onto the existing Netlify site, check `_headers`, deal with the Netlify badge.
 - Then the emulator (Pixel Tablet, API 36): install, first setup, shifts for 2 test employees, airplane-mode
   test, check the Time log, the open-shift notice, and a TEST report.
+- **First run done (30 Dec 2026): everything passed except the five findings below** — see
+  `docs/DECISIONS.md` "The emulator run".
+
+### M5b-2 — the emulator findings (code, done)
+- A manager's edit of a **time** reached `onEdit` with no `e.oldValue` and no `e.value`, so Original value
+  and the whole Audit row came out blank. The Time log now keeps a last column **Tablet time** that `doPost`
+  writes and nobody edits; Original value reads that, New value is read back off the cell after the edit.
+  *Set up / repair* adds the column to the running Sheet and fills it in for untouched rows.
+- The offline banner no longer says "0 entries will sync".
+- *Set web app link…* answers with the HTTP code and one sentence instead of Google's error page.
+- `docs/DEPLOY.md`: UTF-8 on every `Get-Content`, the new Netlify drop zone and project visibility, the
+  badge, and how to type a time in this Sheet's locale.
+- `APP_VERSION` bumped to `1.0.0-rc2`.
+- **Done when:** 35 backend tests, 89 app unit tests and 63 Playwright tests pass (they do), and the
+  emulator run is repeated from §4.8.
 
 ## M6 — Hand-over prep
 - Real Galaxy Tab A11+: battery protection Maximum, app pinning, screen timeout, landscape lock.

@@ -47,8 +47,8 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
 - Do not change the API (`docs/API.md`) without updating both sides and the tests.
 
 ## Commands
-- Backend logic tests: `node --test backend/test/*.test.js`  (25 tests, all must pass)
-- App unit tests: `node --test tests/*.test.js`  (88 tests)
+- Backend logic tests: `node --test backend/test/*.test.js`  (35 tests, all must pass)
+- App unit tests: `node --test tests/*.test.js`  (89 tests)
 - Report formula check (optional, needs LibreOffice recalc script): `RECALC_PY=/path/recalc.py python3 backend/test/validate_report_xlsx.py`
 - App end-to-end tests: `npx playwright test` (Chromium, one worker) against the fake Apps Script in
   `tests/e2e/fake-apps-script.js`, which mimics Apps Script's 302 redirect + CORS header and runs the real
@@ -64,14 +64,16 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
 - Verify any claim about browser/Android/Apps Script behaviour (docs or a test) before relying on it.
 - Ask before adding dependencies, a framework or a build step.
 
-## Status (29 Dec 2026)
+## Status (30 Dec 2026)
 - Backend built and verified in real Google: TEST report emailed + saved to Drive with correct totals.
 - POC verified: offline save → sync with no duplicates on desktop Chrome and the Android emulator (Pixel Tablet, API 36).
 - M1–M4 done and pushed: data layer, screens, manager + setup, offline/PWA.
-- M5a done (code only): `bootstrap` returns `openShifts`, the manager notice uses it, `docs/DEPLOY.md` written,
-  APP_VERSION 1.0.0-rc1.
-- M5b in progress (real deployment). The web app is deployed and `bootstrap` answers `ok:true` with
-  `openShifts`. Fixed from that run: the Sheet no longer guesses its own web app link —
-  **ShiftMate › Set web app link…** saves a health-checked link in Script Properties (`getService().getUrl()`
-  returned a dead `/exec` id), and **Change pairing key…** rotates the key. Next: Isanka repastes the backend,
-  deploys a new version, sets the link, then the emulator run (`docs/DEPLOY.md` §3–§4).
+- M5a done (code only): `bootstrap` returns `openShifts`, the manager notice uses it, `docs/DEPLOY.md` written.
+- M5b: the web app is deployed and answers; the app is on Netlify; the **emulator run passed** except five
+  findings, all fixed in code as M5b-2 (APP_VERSION 1.0.0-rc2). The biggest: Apps Script gives an `onEdit`
+  trigger **no `e.oldValue` / `e.value` for a date cell**, so the Time log now has a last column
+  **Tablet time** (written by `doPost`, never edited) and that is what *Original value* reads;
+  see `docs/DECISIONS.md` "The emulator run".
+- **Next:** Isanka repastes `Logic.gs` + `Code.gs`, deploys a new version, runs
+  **ShiftMate › Set up / repair** (it adds the Tablet time column), re-drops `app/` on Netlify, then repeats
+  `docs/DEPLOY.md` §3a/§3c and §4.8. The Netlify "Powered by Netlify" badge is still to be decided (§3c).

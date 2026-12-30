@@ -3,7 +3,9 @@
  *
  * Tabs (created by ShiftMate › Set up sheets):
  *   Employees      the owner adds staff here: ID, name, 4-digit PIN, active, manager
- *   Time log       one row per tap from the tablet; managers fix or add times here
+ *   Time log       one row per tap from the tablet; managers fix or add times here. The last
+ *                  column, Tablet time, is what the tablet recorded and is never edited —
+ *                  it is the "Original value" when a manager corrects a time (see onEditInstalled)
  *   Settings       shop name, report email(s), Drive folder, offline alert
  *   Reports        ledger of reports sent (so each week is sent exactly once)
  *   Audit          every manager edit to the Time log
@@ -27,9 +29,16 @@ var UPDATE_HOUR = 7;         // updated report: next morning from 7 am
 var ALERT_HOURS = [7, 19];   // only send tablet-offline alerts between 7 am and 7 pm
 var OPEN_SHIFT_DAYS = 14;    // bootstrap: how far back to look for shifts with no Out
 var T = { emp: 'Employees', log: 'Time log', set: 'Settings', rep: 'Reports', aud: 'Audit', tab: 'Tablet status' };
+// 'Tablet time' is the LAST column on purpose: it was added in M5b and the columns before it
+// must not move (the owner's Sheet, the report and every doc name them by position).
 var LOG_HEAD = ['event_id', 'Employee ID', 'Employee', 'Action', 'Time', 'Received', 'Device',
-                'Edited by', 'Edited at', 'Original value', 'Note'];
-var COL = { id: 1, emp: 2, name: 3, action: 4, time: 5, received: 6, device: 7, by: 8, at: 9, orig: 10, note: 11 };
+                'Edited by', 'Edited at', 'Original value', 'Note', 'Tablet time'];
+var COL = { id: 1, emp: 2, name: 3, action: 4, time: 5, received: 6, device: 7, by: 8, at: 9, orig: 10,
+            note: 11, tablet: 12 };
+var TIME_FMT = 'ddd d mmm yyyy h:mm am/pm';         // the Time / Received / Tablet time columns
+var TABLET_TIME_NOTE = 'What the tablet recorded. ShiftMate writes this and never changes it — ' +
+  'do not edit this column.\n\nIt is what goes into "Original value" when you correct a time in ' +
+  'column E, because Google does not tell the script what a date cell held before an edit.';
 // How the owner finds the one link that works. Apps Script has no API for it — the deployed
 // web app URL is only in that dialog (see showConnection) — so it is pasted in once and saved.
 var WEB_APP_HOWTO = 'Deploy › Manage deployments › copy the Web app URL (it ends /exec),\n' +
@@ -53,10 +62,16 @@ function onOpen() {
 function setup() {
   var ss = SpreadsheetApp.getActive();
   ss.setSpreadsheetTimeZone(TZ);
+  // Repairs the header row in place: a tab that already holds data but is missing a column
+  // added in a later release (Time log › Tablet time, M5b) gets the header written over the
+  // top. Nothing below row 1 is touched, so no data is lost and no column moves.
   var mk = function (name, head) {
     var sh = ss.getSheetByName(name) || ss.insertSheet(name);
-    if (sh.getLastRow() === 0) sh.appendRow(head);
-    sh.getRange(1, 1, 1, head.length).setFontWeight('bold').setBackground('#16181D').setFontColor('#FFFFFF');
+    if (sh.getMaxColumns() < head.length) sh.insertColumnsAfter(sh.getMaxColumns(), head.length - sh.getMaxColumns());
+    var rg = sh.getRange(1, 1, 1, head.length);
+    var cur = rg.getValues()[0].map(function (v) { return String(v); });
+    if (cur.join('|') !== head.join('|')) rg.setValues([head]);     // no header contains a '|'
+    rg.setFontWeight('bold').setBackground('#16181D').setFontColor('#FFFFFF');
     sh.setFrozenRows(1);
     return sh;
   };
@@ -69,11 +84,15 @@ function setup() {
   emp.setColumnWidths(1, 5, 140);
 
   var log = mk(T.log, LOG_HEAD);
-  log.getRange('E:F').setNumberFormat('ddd d mmm yyyy h:mm am/pm');
-  log.getRange('I:I').setNumberFormat('ddd d mmm yyyy h:mm am/pm');
+  log.getRange('E:F').setNumberFormat(TIME_FMT);
+  log.getRange('I:I').setNumberFormat(TIME_FMT);
+  log.getRange(1, COL.tablet, log.getMaxRows(), 1).setNumberFormat(TIME_FMT);       // Tablet time
+  log.getRange(1, COL.tablet).setNote(TABLET_TIME_NOTE);
   log.getRange(2, COL.action, log.getMaxRows() - 1, 1).setDataValidation(
     SpreadsheetApp.newDataValidation().requireValueInList(['in', 'break_start', 'break_end', 'no_break', 'out'], true).build());
-  log.setColumnWidth(1, 120); log.setColumnWidths(5, 2, 190); log.setColumnWidth(9, 190); log.setColumnWidth(11, 240);
+  log.setColumnWidth(1, 120); log.setColumnWidths(5, 2, 190); log.setColumnWidth(9, 190);
+  log.setColumnWidth(11, 240); log.setColumnWidth(COL.tablet, 190);
+  backfillTabletTime_(log);
 
   var set = mk(T.set, ['Setting', 'Value', 'Help']);
   var defaults = [
@@ -181,8 +200,12 @@ function setWebAppUrl() {
 
 /**
  * Health-check a web app link with the pairing key: GET ?key=… must answer {"ok":true}
- * (docs/API.md). Returns null when it does, otherwise a sentence saying exactly what came
- * back — every wrong link fails differently and the owner has to tell them apart.
+ * (docs/API.md). Returns null when it does, otherwise the one plain sentence
+ * SM.describeHealthReply makes out of the HTTP code and the reply.
+ *
+ * The reply itself is never shown. A dead /exec id answers Google's "Sorry, unable to open the
+ * file" page, and dumping that HTML into the alert (M5b, the first real deployment) filled the
+ * dialog with markup and said nothing the code and the sentence do not say better.
  */
 function checkWebAppUrl_(url, key) {
   var res;
@@ -190,26 +213,9 @@ function checkWebAppUrl_(url, key) {
     res = UrlFetchApp.fetch(url + '?key=' + encodeURIComponent(key),
       { muteHttpExceptions: true, followRedirects: true });
   } catch (err) {
-    return 'The request failed: ' + (err && err.message || err);
+    return 'The request could not be made at all: ' + (err && err.message || err);
   }
-  var body = String(res.getContentText() || '').trim();
-  var code = res.getResponseCode();
-  if (code !== 200) return 'The link answered HTTP ' + code + ':\n\n' + body.slice(0, 300);
-  var data = null;
-  try {
-    data = JSON.parse(body);
-  } catch (err2) {
-    // an HTML page here is the very bug this menu item exists for: a /exec id that is not
-    // the live deployment answers "Sorry, unable to open the file"
-    return 'The link answered a web page, not ShiftMate — that is what a /exec link answers when it is not ' +
-      'the live deployment.\n\nIt said:\n' + body.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
-  }
-  if (!data || data.ok !== true) {
-    return 'ShiftMate answered: ' + JSON.stringify(data).slice(0, 300) +
-      (data && data.error === 'bad key'
-        ? '\n\nThat is another Sheet\'s web app — it does not know this Sheet\'s pairing key.' : '');
-  }
-  return null;
+  return SM.describeHealthReply(res.getResponseCode(), res.getContentText());
 }
 
 /**
@@ -282,8 +288,28 @@ function readLog_() {
     return { row: i + 2, event_id: String(r[0]), emp_id: String(r[1]).trim(), action: String(r[3]).trim(),
              time: r[4] instanceof Date ? r[4] : null, received: r[5] instanceof Date ? r[5] : null,
              edited: !!r[7], editedAt: r[8] instanceof Date ? r[8] : null,
-             original: r[9] === '' ? undefined : r[9], note: String(r[10] || '') };
+             original: r[9] === '' ? undefined : r[9], note: String(r[10] || ''),
+             tabletTime: r[11] instanceof Date ? r[11] : null };
   });
+}
+
+/**
+ * Fill in Tablet time on a Sheet that was running before that column existed (M5b).
+ *
+ * Only rows the tablet wrote that no manager has touched — SM.tabletTimeBackfill decides,
+ * and it is tested in Node. One write for the whole column, so repairing a year-old Sheet
+ * is one operation rather than a thousand.
+ */
+function backfillTabletTime_(log) {
+  var n = log.getLastRow() - 1;
+  if (n < 1) return 0;
+  var fill = SM.tabletTimeBackfill(readLog_());
+  if (!fill.length) return 0;
+  var rg = log.getRange(2, COL.tablet, n, 1);
+  var col = rg.getValues();
+  fill.forEach(function (f) { col[f.row - 2][0] = f.value; });
+  rg.setValues(col);
+  return fill.length;
 }
 
 function sha256Bytes_(s) { return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s, Utilities.Charset.UTF_8); }
@@ -335,8 +361,11 @@ function doPost(e) {
         accepted.push(ev.event_id);                    // already stored also counts as accepted
         if (have[ev.event_id] || SM.ACTIONS.indexOf(ev.action) < 0) return;
         have[ev.event_id] = true;
-        rows.push([ev.event_id, ev.emp_id, names[ev.emp_id] || '', ev.action, new Date(ev.tablet_time), now,
-                   String(body.device || ''), '', '', '', '']);
+        var stamp = new Date(ev.tablet_time);
+        // Time (E) is what the report reads and what a manager may correct; Tablet time (L) is
+        // the same moment kept untouched, so a correction still knows what it replaced.
+        rows.push([ev.event_id, ev.emp_id, names[ev.emp_id] || '', ev.action, stamp, now,
+                   String(body.device || ''), '', '', '', '', stamp]);
       });
     if (rows.length) sh.getRange(sh.getLastRow() + 1, 1, rows.length, LOG_HEAD.length).setValues(rows);
     heartbeat_(String(body.device || 'tablet'), body.status || {}, now);
@@ -358,6 +387,19 @@ function heartbeat_(device, st, now) {
 }
 
 // ====================================================================== manager edits
+/**
+ * Audit every manager edit of the Time log, and fill in the housekeeping columns.
+ *
+ * **Neither `e.oldValue` nor `e.value` can be trusted here.** In the real Sheet (M5b) a Time
+ * cell changed from 3:12 PM to 3:15 PM arrived with no old value and no new value at all —
+ * the Audit row had both columns blank and Original value read "(empty)". Only text edits
+ * (the Action column) come through. So:
+ *
+ *   Original value — a Time edit reads the **Tablet time** column, which the tablet wrote and
+ *                    no manager edits; `e.oldValue` is only a fallback (SM.originalValue).
+ *   New value      — read back off the sheet after the edit, as displayed, so it is formatted
+ *                    exactly like the column the manager typed into.
+ */
 function onEditInstalled(e) {
   var r = e && e.range;
   if (!r || r.getSheet().getName() !== T.log || r.getRow() < 2) return;
@@ -372,7 +414,9 @@ function onEditInstalled(e) {
   lock.waitLock(20000);
   try {
     for (var row = r.getRow(); row < r.getRow() + r.getNumRows(); row++) {
-      var vals = sh.getRange(row, 1, 1, LOG_HEAD.length).getValues()[0];
+      var rg = sh.getRange(row, 1, 1, LOG_HEAD.length);
+      var vals = rg.getValues()[0];
+      var disp = rg.getDisplayValues()[0];               // already the post-edit state: onEdit runs after
       if (!String(vals[COL.emp - 1]).trim() && !String(vals[COL.action - 1]).trim() && !vals[COL.time - 1]) continue;
       var id = String(vals[0]);
       var added = false;
@@ -386,28 +430,29 @@ function onEditInstalled(e) {
       var emps = employees_();
       for (var k = 0; k < emps.length; k++) if (emps[k].id === String(vals[COL.emp - 1]).trim()) empName = emps[k].name;
       if (empName) sh.getRange(row, COL.name).setValue(empName);
-      var oldV = added ? '(added by manager)' : single ? describeOld_(e.oldValue, c1 === COL.time) : '(several cells changed)';
-      if (vals[COL.orig - 1] === '') sh.getRange(row, COL.orig).setValue(oldV === '' ? '(empty)' : oldV);
+      var oldV = SM.originalValue({ added: added, single: single, isTime: c1 === COL.time,
+                                    tabletTime: disp[COL.tablet - 1], oldValue: e.oldValue }, serialAsTime_);
+      if (vals[COL.orig - 1] === '') sh.getRange(row, COL.orig).setValue(oldV);
       sh.getRange(row, COL.by, 1, 2).setValues([[who, now]]);
       var action = String(vals[COL.action - 1]).trim();
       var field = c1 !== c2 ? 'Several fields'
         : c1 === COL.time ? (SM.FIELD[action] || action || 'Time') + ' time'
         : c1 === COL.action ? 'Action' : 'Employee ID';
-      sheet_(T.aud).appendRow([now, id, String(vals[COL.emp - 1]), field, oldV, single ? e.value : '', who]);
+      var newV = single ? disp[c1 - 1] : '(several cells changed)';
+      sheet_(T.aud).appendRow([now, id, String(vals[COL.emp - 1]), field, oldV, newV, who]);
     }
   } finally {
     lock.releaseLock();
   }
 }
 
-/** e.oldValue for a date cell is a serial number: show it as a readable time instead. */
-function describeOld_(v, isTime) {
-  if (v === undefined || v === null) return '';
-  if (isTime && /^\d+(\.\d+)?$/.test(String(v))) {
-    var d = new Date(Math.round((Number(v) - 25569) * 864e5));     // serial -> parts (read as UTC)
-    return Utilities.formatDate(d, 'UTC', 'EEE d MMM h:mm a');
-  }
-  return String(v);
+/**
+ * A spreadsheet date serial as a readable shop time — the one shape of `e.oldValue` that is
+ * worth keeping when there is no Tablet time to fall back on. The serial carries a wall
+ * clock with no zone, so it is read and printed as UTC: the digits come back unchanged.
+ */
+function serialAsTime_(n) {
+  return Utilities.formatDate(new Date(Math.round((n - 25569) * 864e5)), 'UTC', 'EEE d MMM yyyy h:mm a');
 }
 
 // ====================================================================== timer

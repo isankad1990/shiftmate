@@ -228,6 +228,72 @@ to being overruled.
   only "Manage deployments › Edit › New version" and warned against "New deployment" — but a Sheet
   with no web app yet has nothing to edit, and that is exactly the state the real deployment was in.
 
+## The emulator run (M5b, 30 Dec 2026)
+
+Everything in §4 of `docs/DEPLOY.md` passed on the Pixel Tablet emulator except these.
+
+- **A manager's edit of a time cannot ask `e.oldValue`, so the Time log keeps a `Tablet time`
+  column.** *(Isanka, M5b — found in the real Sheet.)* Changing E30 from Wed 30 Dec 3:12 PM to
+  3:15 PM gave an `onEdit` trigger **no old value and no new value at all**: Original value came out
+  `(empty)` and the Audit row's Old and New value were both blank. Typing a time into a new manual
+  row gave a blank New value too. Text edits (Action `out`) came through correctly, and *Edited by*
+  was right all along — so it is date/time cells specifically. There is nothing to configure: the
+  trigger is simply not given those fields for a date cell. The fix is to stop asking. `doPost` now
+  writes `tablet_time` into a second column as well, which nothing ever edits, and that is what
+  *Original value* reads for a time edit.
+- **`Tablet time` is the LAST column and the existing columns do not move.** The owner's Sheet, the
+  report, the audit trail and every doc name Time log columns by position; inserting one in the
+  middle would silently re-point all of them.
+- **New value is read back off the sheet, not taken from `e.value`.** `onEdit` runs *after* the
+  edit, so the cell already holds the new value; `getDisplayValues()` gives it formatted exactly as
+  the column shows it, which is also what makes Old and New value comparable in the Audit tab.
+- **`Original value` still falls back to `e.oldValue`, then to `(not recorded)`.** *(judgement
+  call.)* A row written before this column existed, or one a manager typed by hand, has no tablet
+  time. `(not recorded)` says that honestly; the old code's `(empty)` claimed the cell had been
+  empty, which was false. The serial-number branch is kept because `e.oldValue` *is* a serial in
+  some replies, and reading it costs three lines.
+- **`Set up / repair` fills `Tablet time` in for old rows, but only ones no manager has touched.**
+  *(judgement call.)* For those the Time cell still is what the tablet sent, so the column is
+  useful on an existing Sheet immediately. A corrected row holds a corrected time (its original is
+  already in column J) and a hand-typed row never had a tablet time — filling either would put a
+  manager's typing in a column labelled "what the tablet recorded". `SM.tabletTimeBackfill` is pure
+  and tested; running the repair twice changes nothing.
+- **`Set up / repair` now rewrites the header row when it differs.** That is how a column reaches a
+  Sheet that is already running. It only ever writes row 1, so no data moves.
+- **The offline banner drops the count when nothing is waiting.** *(Isanka, M5b.)* "times are saved
+  here and **0 entries** will sync when Wi-Fi is back" reads as if something is broken, when in fact
+  everything is already in the Sheet. With nothing waiting there is no count worth saying.
+- **`Set web app link…` shows the HTTP code and one sentence, never the reply.** *(Isanka, M5b.)*
+  The first version pasted Google's "Sorry, unable to open the file" page into the alert — a dialog
+  full of markup that said nothing the code and a sentence do not say better. `SM.describeHealthReply`
+  is pure, so every wrong link (HTML page, `bad key`, 401/403, 404, 5xx, empty) is pinned by a test
+  and each one names its own fix.
+
+## The Netlify badge
+
+- **Hosting is not changing over a badge.** *(Isanka, M5b.)* The floating **Powered by Netlify**
+  badge in the bottom-right corner is a stray tap target on a pinned kiosk tablet, and it shows
+  inside the installed app as well. What the research found, in the order to try it:
+  1. **Project configuration › General › Powered by Netlify badge** turns it off, and the change
+     needs no redeploy. A Free team created **before 30 October 2026** can use it on any project;
+     a Free team created on or after that date sees the setting locked and needs Personal or Pro.
+     This is the first thing to check, because if this team is old enough it is simply done.
+  2. **The badge appears only on *public* projects** — which is no help here: production has to be
+     public or the tablet cannot load the app at all.
+  3. **Hide it with CSS** (`#nl-badge-frame { display: none !important }` — the selector has to be
+     confirmed against the live page first). It only hides it: the script still loads, and Netlify
+     can rename the element whenever it likes. A fallback, not a plan.
+  4. **A `Content-Security-Policy` in `app/_headers` whose `script-src` omits `'unsafe-inline'`**
+     blocks the injected script outright — Netlify's own docs say so. Our `index.html` has no inline
+     script, so it is plausible; it is also a security header added for a cosmetic reason, and it
+     would have to be tested against the service worker on a real tablet before anyone trusts it.
+  - **What it links to:** a Netlify card inviting the visitor to build a project with an agent or
+    drop an existing one onto Netlify. Nothing about this shop, and nothing a staff member should
+    land on mid-shift.
+  - **Either way the badge is baked into the cached `index.html`**, because Netlify injects it as it
+    serves the page and `sw.js` caches what it is given. Turning it off reaches a tablet only with
+    the next `APP_VERSION`.
+
 ## Code and tests
 
 - **Plain scripts with a `module.exports` footer, like `Logic.gs`** — no framework, no build step,

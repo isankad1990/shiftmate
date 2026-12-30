@@ -13,6 +13,7 @@ amber (on break / no break) `#B45309` bg `#FEF3C7`, red (offline / problems) `#B
 - Summary line: "3 working now · 1 on break".
 - **Offline banner** (only when offline or events waiting):
   "Wi-Fi is down. Keep using the tablet as normal — times are saved here and N entries will sync when Wi-Fi is back."
+  With nothing waiting the count is left out: "… times are saved here and will sync when Wi-Fi is back." (M5b).
 - Footer: "Last synced 11:42 am · N waiting" and "Weekly report: Sunday 10:00 pm".
 
 ## 2. PIN (`S1Pin`)

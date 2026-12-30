@@ -1,4 +1,4 @@
-# Deploying ShiftMate (M5a → M5b)
+# Deploying ShiftMate (M5b)
 
 A step-by-step checklist for Isanka. Nothing here is automated: the backend is pasted into Apps Script
 by hand and the app is dropped onto Netlify by hand, on purpose — one shop, one tablet, no build step.
@@ -22,13 +22,25 @@ open the Sheet → **Extensions › Apps Script**.
 
 | Repo file | Apps Script file | Changed since the last paste? |
 |---|---|---|
-| `backend/Logic.gs` | `Logic.gs` | **yes** — `SM.openShiftsBefore()` (M5a), `SM.looksLikeWebAppUrl()` and `SM.newPairingKey()` (M5b) |
-| `backend/Code.gs` | `Code.gs` | **yes** — `bootstrap` returns `openShifts` (M5a); *Set web app link…* and *Change pairing key…* (M5b) |
+| `backend/Logic.gs` | `Logic.gs` | **yes** — `SM.originalValue()`, `SM.tabletTimeBackfill()`, `SM.describeHealthReply()` (M5b-2) |
+| `backend/Code.gs` | `Code.gs` | **yes** — the **Tablet time** column, the rewritten `onEditInstalled`, a short *Set web app link…* error (M5b-2) |
 | `backend/Report.gs` | `Report.gs` | no |
 | `backend/TestData.gs` | `TestData.gs` | no (this file is deleted at hand-over, M6) |
 
-After pasting, reload the Sheet once (or run `onOpen` from the editor) so the ShiftMate menu shows the two
-new items.
+**Copy each file with PowerShell, not by opening it in an editor** — and always with `-Encoding UTF8`:
+
+```powershell
+Get-Content backend\Logic.gs -Raw -Encoding UTF8 | Set-Clipboard
+# paste into Logic.gs in the Apps Script editor (Ctrl+A, Ctrl+V), then the next file
+Get-Content backend\Code.gs  -Raw -Encoding UTF8 | Set-Clipboard
+```
+
+> **`-Encoding UTF8` on every `Get-Content` in this file.** Windows PowerShell 5.1 defaults to the
+> Windows-1252 code page, so a UTF-8 file comes back mis-decoded: `…` arrives as `â€¦` and `›` as `â€º`.
+> These files are full of both, in the very alert text the owner reads. If you see `â€` anywhere in the
+> Apps Script editor, the paste is wrong — redo it with `-Encoding UTF8`.
+
+After pasting, reload the Sheet once (or run `onOpen` from the editor) so the ShiftMate menu is current.
 
 Then **Save** (Ctrl+S). Saving is what the 15-minute `tick()` timer picks up.
 
@@ -55,6 +67,22 @@ only place Google shows it.
 
 While the old version is still live the tablet keeps working: with no `openShifts` in the reply it falls
 back to its own records and says so on the notice.
+
+### 1a. Run *Set up / repair* — it adds the Tablet time column
+
+The Time log has a new **last** column, **Tablet time** (column L): what the tablet recorded, written by
+ShiftMate and never edited. It is what goes into *Original value* when a manager corrects a time, because
+Google tells the script nothing about what a date cell held before an edit (§4.8).
+
+> **ShiftMate › Set up / repair sheets and timers**
+
+It only writes the header row and formats — **no row of data moves and no column shifts**. It also fills in
+Tablet time for rows the tablet wrote that no manager has touched, so the column is useful on this Sheet's
+existing history straight away. Rows a manager corrected, and rows typed in by hand, stay empty on purpose:
+their Time cell is no longer what a tablet said.
+
+**Check:** the Time log's column **L** reads *Tablet time*, with a note on the header cell saying not to
+edit it; the rows the tablet sent now show a time there that matches column E.
 
 ### 1b. Tell the Sheet its own web app link
 
@@ -119,7 +147,7 @@ the URL: that employee and date appear in the list.
 The app is plain files, with no build step. **Publish the `app/` folder itself** — not the repo root, not
 a zip of the repo.
 
-1. Make sure `app/js/version.js` holds the version you mean to ship (`APP_VERSION = '1.0.0-rc1'`).
+1. Make sure `app/js/version.js` holds the version you mean to ship (`APP_VERSION = '1.0.0-rc2'`).
    Bumping it *is* the release: the service worker builds its cache name from it (CLAUDE.md rule 9).
 2. Netlify → log in → **check the ShiftMate site is still in the account** and note its address. A site
    nobody has touched for a while may have been deleted, or sit under a different team than you remember.
@@ -132,13 +160,37 @@ a zip of the repo.
    (Chrome ⋮ › Settings › Site settings › All sites → the site → *Clear & reset*).
 4. Open the **existing** ShiftMate site. Do **not** use "Add new site": the tablet's home-screen icon
    points at the current address.
-5. Open the site's **Deploys** tab. There is a drop zone for a folder near the deploy list (Netlify words it
-   differently from one UI version to the next — it is the box that asks you to drag and drop your site
-   folder).
-6. Drag the **`app` folder** from Windows Explorer onto that drop zone and wait for the deploy to go green.
+5. Open the project's **Deploys** tab. In the current Netlify UI the drop zone is headed
+   **"Drop files to deploy"** (older wording: "Drag and drop your site output folder here"). It sits under
+   the deploy list; on a narrow window you may have to scroll past *Deploy settings* to reach it.
+6. Drag the **`app` folder itself** from Windows Explorer onto that box — the folder, not the files inside
+   it and not the repo root — and wait for the deploy to go green.
+
+> **Never upload a zip made with PowerShell 5.1's `Compress-Archive`.** It writes the entry names with
+> **backslashes** (`js\app.js`), which is not a legal zip path; Netlify then publishes one flat file called
+> `js\app.js` and the browser's request for `/js/app.js` is a **404** — `index.html` loads and nothing
+> works. Dropping the folder avoids the question entirely. (If a zip is ever unavoidable, make it with
+> Explorer's *Send to › Compressed (zipped) folder*, and zip the **contents** of `app`, not `app` itself.)
 
 **Check:** open `https://<your-site>.netlify.app/` — the app appears (Home, or "Connect this tablet" in a
-fresh browser). On a connected tablet the Manager panel's **App version** row reads **1.0.0-rc1**.
+fresh browser). On a connected tablet the Manager panel's **App version** row reads **1.0.0-rc2**.
+Open `https://<your-site>.netlify.app/js/app.js` too: it must show JavaScript, not a 404 page.
+
+### 3a. Make the project visible to the tablet (and only the previews private)
+
+Netlify creates new projects **private** now, and a private project asks every visitor to log in — which a
+shop tablet cannot do. Production therefore has to be public. The deploy previews do not, and they are the
+copies nobody should stumble on.
+
+> **Project configuration → (the project's) Manage → Who can see it → Customize**
+> · set **Private**, then **Applies to: Previews only**
+
+That leaves **production public and previews private**, which is what this app needs: the tablet loads the
+live site with no login, and a preview URL asks for one.
+
+**Check:** open the production address in an **incognito window** (Ctrl+Shift+N — no Netlify session there).
+The app must appear with no login screen. If you are asked to log in, *Applies to* is still set to
+everything; change it to *Previews only*.
 
 ### 3b. Did `_headers` take effect?
 
@@ -166,13 +218,30 @@ that it is not something like `max-age=31536000`). Then do the same for `/js/ver
 If it is missing, `_headers` did not reach the publish root — you dropped the wrong folder. The file must
 sit beside `index.html` in whatever you published.
 
-### 3c. Turn off the Netlify site toolbar
+### 3c. The "Powered by Netlify" badge in the corner
 
-Netlify adds a floating badge/drawer to sites on some plans, and on a pinned shop tablet that is a stray
-tap target. In the site's settings look for **Netlify drawer** (older UI: *Site toolbar*) and switch it
-off — if you cannot find it, type "drawer" into the settings search.
+Netlify injects a floating **Powered by Netlify** badge into the bottom-right corner of every page of a
+**public** project on a Free plan. Tapping it opens a Netlify card ("build your own project", "drop an
+existing project onto Netlify") — on a pinned kiosk tablet that is a stray tap target over the app, and it
+shows up inside the installed app too. Try to switch it off:
 
-**Check:** reload the app on the tablet; no Netlify badge in the corner.
+> **Project configuration → General → Powered by Netlify badge** → turn it off → **Save**
+> (it takes effect on the next request; no redeploy needed)
+
+- **If the setting is there, that is the end of it.** Free teams created **before 30 October 2026** can turn
+  it off on any project.
+- **If it is locked**, this team was created on or after that date and the toggle needs a paid plan. The
+  badge appears only on *public* projects — but production has to be public for the tablet (§3a), so that is
+  not a way out. Read the options in `docs/DECISIONS.md` ("The Netlify badge") before changing anything.
+- It is **not** the *Netlify Drawer*, which is a different thing (deploy previews only, free to disable
+  under *Build & deploy → Deploy Previews*). Turning the drawer off does not remove this badge.
+
+**One thing to know either way:** Netlify injects the badge into `index.html` as it serves it, and our
+service worker caches `index.html`. A tablet that already cached a page **with** the badge keeps showing it
+until the next `APP_VERSION` makes a fresh cache. So: switch the badge off *before* the deploy you want the
+tablet to pick up, or bump `APP_VERSION` again afterwards.
+
+**Check:** reload the app on the tablet after the next version lands — no badge in the corner.
 
 ---
 
@@ -208,7 +277,7 @@ Start the AVD (Pixel Tablet, API 36), rotate to **landscape**, and keep the Shee
    *Check:* a green "Connected to <shop> · N people on the staff list", then Home with the staff tiles.
 3. Open **Manager › Use pairing key** and enter the 8 digits.
    *Check:* Connection **Connected**, Last sync a moment ago, Waiting to send **0**,
-   **Works without Wi-Fi: Yes**, App version **1.0.0-rc1**, and **no clock warning**.
+   **Works without Wi-Fi: Yes**, App version **1.0.0-rc2**, and **no clock warning**.
    *Check in the Sheet:* the **Tablet status** tab has a row `Emulator tablet`, Last seen just now.
 
 **3. A full shift (employee A)**
@@ -241,24 +310,43 @@ Start the AVD (Pixel Tablet, API 36), rotate to **landscape**, and keep the Shee
 - one row per tap, in order, `Device` = `Emulator tablet`;
 - the times are the **shop times you tapped** — not UTC, not an hour out;
 - **no duplicate `event_id`** (sort by column A if you want to be sure) — that is what the outbox is for;
-- A's offline shift arrived complete, timed when it was *tapped*, not when it synced.
+- A's offline shift arrived complete, timed when it was *tapped*, not when it synced;
+- **Tablet time** (column L) holds the same time as column E on every one of these rows — it is the copy
+  that survives a manager's correction (§4.8 step 5).
 
 **7. Tablet status**
-*Check:* Waiting to send `0`, Oldest waiting empty, Storage protected, App version `1.0.0-rc1`.
+*Check:* Waiting to send `0`, Oldest waiting empty, Storage protected, App version `1.0.0-rc2`.
 
-**8. "Someone never clocked out" (new in M5a)**
+**8. "Someone never clocked out", and the audit trail of a manager edit**
+
+> **How to type a time into this Sheet.** The Sheet's locale wants **`m/d/yyyy h:mm`** —
+> `12/29/2026 9:00` for 9 am on 29 December, **month first**, 24-hour clock. The column then *displays*
+> it as `Mon 29 Dec 2026 9:00 AM`, which is not the format you type.
+> A time typed the New Zealand way (`29/12/2026 9:00`) is stored as **text**, stays left-aligned, and both
+> the weekly report and `openShifts` ignore the row. If that happens, retype it month-first — do not try
+> to reformat the cell.
+
 1. In the Sheet, add a row by hand on the **Time log**: `Employee ID` = A's id, `Action` = `in`,
-   `Time` = **yesterday** 09:00. Leave `event_id` empty — the script fills it in, along with the employee
-   name, "Manual entry" and the audit trail.
-   *Check:* the Time cell lines up right and reads like the other times in that column. If it stays
-   left-aligned plain text, the Sheet did not understand it as a date — retype it in the same format the
-   rows above use, or the report and `openShifts` will both ignore the row.
+   `Time` = **yesterday** 9:00 (typed `m/d/yyyy h:mm`, as above). Leave `event_id` empty — the script fills
+   it in, along with the employee name, "Manual entry" and the audit trail.
+   *Check:* the Time cell is **right-aligned** and reads like the other times in that column.
+   *Check:* `Original value` reads **(added by manager)**, `Tablet time` (column L) stays **empty** — no
+   tablet recorded this — and the **Audit** tab has a row whose `New value` shows the time you typed, not a
+   blank.
 2. On the tablet: **Manager › Refresh staff list**.
    *Check:* the yellow notice names A and **yesterday's date**, and does **not** say "From this tablet's
    records" — that sentence only appears while the web app has not been redeployed.
 3. Now type the missing `out` row for A at yesterday 17:00 and press **Refresh staff list** again.
    *Check:* the notice is gone.
 4. *Check the staff screens:* A can still clock in normally today. An old open shift never blocks anyone.
+5. **Correct a real tap** (this is the M5b-2 fix). On a row the **tablet** sent in step 3 or 5, change the
+   `Time` by a few minutes — say 3:12 PM to 3:15 PM.
+   *Check on the Time log:* `Original value` shows the **old time in words** (`Wed 30 Dec 2026 3:12 PM`),
+   not `(empty)`, and `Tablet time` still shows that same old time — it is where the original came from.
+   *Check on the Audit tab:* the new row's `Field` reads e.g. *Out time*, `Old value` is that old time and
+   `New value` is the **new** time. Neither may be blank. `Changed by` is the owner's email.
+   *Check:* change the same cell a second time — `Original value` does **not** change (it keeps the first,
+   genuine original), while the Audit tab gets a second row with the second change.
 
 **9. A TEST report**
 1. Sheet → **ShiftMate › Send a TEST report for this week now**.
@@ -268,7 +356,8 @@ Start the AVD (Pixel Tablet, API 36), rotate to **landscape**, and keep the Shee
    - the no-break shift shows **No break** in both break columns;
    - a shift with a missing time shows **No entry** and **Incomplete – No entry**, and is counted under
      "Need checking" in the email;
-   - the row you corrected by hand in step 8 shows as **Edited by manager**, with the original value kept.
+   - the rows from step 8 show as **Edited by manager**, with the original value kept — including the real
+     time correction from step 8.5, which used to come out blank.
 
 **10. Clean up**
 - Delete the rows you added by hand in step 8 (a TEST report does not touch the Reports ledger, so nothing
@@ -303,7 +392,12 @@ the Sheet's Tablet status row for it has a fresh *Last seen*.
 | `{"ok":false,"error":"bad key"}` | Wrong pairing key, or the web app link of a different Sheet. |
 | "Sorry, unable to open the file" on the link | Not the live deployment's link. Take it from Deploy › Manage deployments and redo step 1b. |
 | *Show tablet connection details* explains how to get the link instead of showing one | Nothing is saved yet: step 1b. It never guesses the link. |
-| *Set web app link…* refuses the link | The message says what came back. A web page instead of JSON = not the live deployment; `bad key` = another Sheet's web app; HTTP 403/404 = the deployment's access is not "Anyone". |
+| *Set web app link…* refuses the link | The message is one sentence starting with the HTTP code. `HTTP 200 — a Google web page came back` = not the live deployment; `bad key` = another Sheet's web app; `HTTP 403` = access is not "Anyone"; `HTTP 404` = nothing is deployed there. |
+| `Original value` reads `(not recorded)` after a time edit | That row has no **Tablet time**: it was written before §1a ran, or a manager typed it by hand. Rows the tablet has sent since §1a all have one. |
+| The Audit tab's `Old value` / `New value` are blank | The pasted `Code.gs` is older than M5b-2, or *Set up / repair* (§1a) has not run, so there is no Tablet time column to read. |
+| `/js/app.js` is a 404 but `index.html` loads | A zip made with `Compress-Archive` was uploaded. Drop the **`app` folder** instead (§3). |
+| Netlify asks the tablet to log in | The project is private for production as well as previews: §3a, *Applies to: Previews only*. |
+| A "Powered by Netlify" badge in the corner | §3c — turn it off if this Free team can, and remember the cached `index.html` keeps it until the next `APP_VERSION`. |
 | `openShifts` missing from `bootstrap` | Step 1: *Manage deployments › Edit › New version* was skipped. |
 | The tablet keeps the old version after a deploy | §3b: `cache-control: no-cache` on `sw.js` and `js/version.js` — and did `APP_VERSION` change? |
 | "Could not reach that link" during setup | The link must start `https://script.google.com/macros/s/` and end `/exec` — not `/dev`, not the Sheet URL. |

@@ -306,3 +306,92 @@ test('a new pairing key is always 8 digits', () => {
     assert.match(SM.newPairingKey(Math.random), /^\d{8}$/);
   }
 });
+
+// ------------------------------------------------------------------ manager edits (M5b)
+// The real Sheet gave the onEdit trigger no usable e.oldValue and no e.value for a date/time
+// cell: Original value came out "(empty)" and the Audit row's Old/New value were both blank.
+// A Time edit therefore reads the Tablet time column instead of believing the event.
+const SERIAL = (n) => `serial:${n}`;      // stands in for Utilities.formatDate in Apps Script
+
+test('a corrected time takes its Original value from the Tablet time column', () => {
+  const o = { added: false, single: true, isTime: true,
+              tabletTime: 'Wed 30 Dec 2026 3:12 PM', oldValue: undefined };
+  assert.strictEqual(SM.originalValue(o, SERIAL), 'Wed 30 Dec 2026 3:12 PM');
+  // and it is used even when Google does send something, because it is the value the tablet
+  // recorded — the cell may have been corrected once already
+  assert.strictEqual(SM.originalValue({ ...o, oldValue: 46021.63 }, SERIAL), 'Wed 30 Dec 2026 3:12 PM');
+});
+
+test('a time with no Tablet time falls back to e.oldValue, then to "(not recorded)"', () => {
+  const o = { added: false, single: true, isTime: true, tabletTime: '' };
+  assert.strictEqual(SM.originalValue({ ...o, oldValue: 46021.63 }, SERIAL), 'serial:46021.63');
+  assert.strictEqual(SM.originalValue({ ...o, oldValue: '30/12/2026 15:12' }, SERIAL), '30/12/2026 15:12');
+  // what the real Sheet actually sends for a date cell: nothing at all
+  assert.strictEqual(SM.originalValue({ ...o, oldValue: undefined }, SERIAL), '(not recorded)');
+  assert.strictEqual(SM.originalValue({ ...o, oldValue: '' }, SERIAL), '(not recorded)');
+  assert.strictEqual(SM.originalValue({ ...o, oldValue: null, tabletTime: null }, SERIAL), '(not recorded)');
+});
+
+test('a text edit still uses e.oldValue, and an empty one reads "(empty)"', () => {
+  const o = { added: false, single: true, isTime: false, tabletTime: 'Wed 30 Dec 2026 3:12 PM' };
+  assert.strictEqual(SM.originalValue({ ...o, oldValue: 'break_end' }, SERIAL), 'break_end');
+  assert.strictEqual(SM.originalValue({ ...o, oldValue: '' }, SERIAL), '(empty)');
+  assert.strictEqual(SM.originalValue({ ...o, oldValue: undefined }, SERIAL), '(empty)');
+  // the Tablet time is not borrowed for a column that is not a time
+  assert.notStrictEqual(SM.originalValue({ ...o, oldValue: '' }, SERIAL), 'Wed 30 Dec 2026 3:12 PM');
+});
+
+test('a row the manager added, and a multi-cell paste, say so instead', () => {
+  assert.strictEqual(SM.originalValue({ added: true, single: true, isTime: true, tabletTime: '' }), '(added by manager)');
+  assert.strictEqual(SM.originalValue({ added: true, single: false, isTime: false, oldValue: 'x' }), '(added by manager)');
+  assert.strictEqual(SM.originalValue({ added: false, single: false, isTime: true, tabletTime: 'Wed 30 Dec 2026 3:12 PM' }),
+    '(several cells changed)');
+});
+
+// ------------------------------------------------------------------ repairing an old Sheet (M5b)
+test('repair fills in Tablet time only for untouched rows the tablet wrote', () => {
+  const rows = [
+    { row: 2, event_id: 'a', time: nz(30, '09:00'), tabletTime: null, edited: false },   // fill
+    { row: 3, event_id: 'b', time: nz(30, '12:00'), tabletTime: null, edited: true },    // corrected: Time is not the tablet's
+    { row: 4, event_id: 'manual-1', time: nz(30, '17:00'), tabletTime: null, edited: false },  // typed by hand
+    { row: 5, event_id: 'c', time: nz(30, '13:00'), tabletTime: nz(30, '13:00'), edited: false }, // already has one
+    { row: 6, event_id: 'd', time: null, tabletTime: null, edited: false },              // no time at all
+  ];
+  const fill = [...SM.tabletTimeBackfill(rows)].map((f) => `${f.row}=${f.value.toISOString()}`);
+  assert.deepStrictEqual(fill, [`2=${nz(30, '09:00').toISOString()}`]);
+  // running the repair twice changes nothing more
+  rows[0].tabletTime = rows[0].time;
+  assert.deepStrictEqual([...SM.tabletTimeBackfill(rows)], []);
+  assert.deepStrictEqual([...SM.tabletTimeBackfill([])], []);
+  assert.deepStrictEqual([...SM.tabletTimeBackfill(undefined)], []);
+});
+
+// ------------------------------------------------------------------ the health call's answer (M5b)
+// Set web app link… used to paste Google's error page into the alert. The owner needs the HTTP
+// code and one sentence; every wrong link fails differently and has a different fix.
+test('health reply: only this Sheet\'s web app passes', () => {
+  assert.strictEqual(SM.describeHealthReply(200, '{"ok":true,"serverTime":"2026-12-30T01:00:00.000Z"}'), null);
+  assert.strictEqual(SM.describeHealthReply(200, '  {"ok":true}  '), null);
+});
+
+test('health reply: every failure names the HTTP code and shows no HTML', () => {
+  const cases = [
+    [200, '<!DOCTYPE html><html><body><p>Sorry, unable to open the file at this time.</p></body></html>'],
+    [200, '{"ok":false,"error":"bad key"}'],
+    [200, '{"ok":false,"error":"bad json"}'],
+    [200, '{"serverTime":"x"}'],
+    [401, '<html>Login</html>'], [403, '<html>Forbidden</html>'], [404, 'Not Found'],
+    [500, '<html>Internal error</html>'], [302, ''], [200, ''],
+  ];
+  cases.forEach(([code, body]) => {
+    const msg = SM.describeHealthReply(code, body);
+    assert.ok(msg, `${code} should be refused`);
+    assert.ok(msg.indexOf('HTTP ' + code) === 0, `starts with the code: ${msg}`);
+    assert.ok(msg.length < 220, `one short sentence, not a page: ${msg}`);
+    assert.ok(!/[<>]/.test(msg), `no markup: ${msg}`);
+    assert.ok(msg.indexOf('Sorry, unable') < 0 && msg.indexOf('DOCTYPE') < 0, `no reply body: ${msg}`);
+  });
+  // the two the owner must tell apart
+  assert.match(SM.describeHealthReply(200, '{"ok":false,"error":"bad key"}'), /another Sheet/);
+  assert.match(SM.describeHealthReply(403, '<html>no</html>'), /Who has access: Anyone/);
+});

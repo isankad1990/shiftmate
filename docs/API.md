@@ -59,6 +59,10 @@ Response:
 - `action` ∈ `in`, `break_start`, `break_end`, `no_break`, `out`.
 - `accepted` lists every event_id the server now holds (new **or already stored**). Delete exactly those locally.
 - An event with an unknown `action` is listed in `accepted` but not stored (so it cannot block the outbox).
+- `tablet_time` is written to the Time log **twice**: column E *Time* (what the report reads, and what a
+  manager may correct) and the last column *Tablet time*, which nothing ever edits. A manager's correction
+  takes its "Original value" from that second copy, because Apps Script gives the `onEdit` trigger no old
+  value for a date cell (`docs/DECISIONS.md`). The API itself is unchanged.
 - `device` and `status` update the **Tablet status** tab (used for the "tablet offline" email alert, 7 am–7 pm).
 - `events: []` with `status` is a valid heartbeat.
 - Errors: `{ "ok": false, "error": "bad key" | "bad json" }` → keep events, show "Connection problem" to the manager only.

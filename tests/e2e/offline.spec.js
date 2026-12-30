@@ -28,7 +28,9 @@ test('taps made with no Wi-Fi are saved, counted on the banner, and sync when it
     await context.setOffline(true);
     await expect(page.locator('#home-banner')).toBeVisible();
     await expect(page.locator('#home-banner-text')).toContainText('Wi-Fi is down.');
-    await expect(page.locator('#home-banner-text')).toContainText('0 entries will sync');
+    // nothing waiting: no count at all (a plain "0 entries will sync" read like a fault)
+    await expect(page.locator('#home-banner-text')).toContainText('times are saved here and will sync when Wi-Fi is back');
+    await expect(page.locator('#home-banner-text')).not.toContainText('0 entries');
 
     // signing in still works: the employee list and PIN hashes came from the last bootstrap
     await h.signIn(page, 'E003', '5678');

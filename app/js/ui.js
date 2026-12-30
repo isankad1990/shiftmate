@@ -188,9 +188,13 @@ var SMUi = (function () {
 
     if (offline) {
       banner.hidden = false;
+      // with nothing waiting there is no count worth saying: "0 entries will sync" reads like
+      // something is wrong when in fact everything is already in the Sheet (M5b, emulator run)
       $('home-banner-text').innerHTML = '<strong>Wi-Fi is down.</strong> Keep using the tablet as normal — ' +
-        'times are saved here and ' + waiting + ' ' + (waiting === 1 ? 'entry' : 'entries') +
-        ' will sync when Wi-Fi is back.';
+        (waiting === 0
+          ? 'times are saved here and will sync when Wi-Fi is back.'
+          : 'times are saved here and ' + waiting + ' ' + (waiting === 1 ? 'entry' : 'entries') +
+            ' will sync when Wi-Fi is back.');
     } else if (waiting > 0 && SMState.waitingIsStale(data.oldest, new Date())) {
       banner.hidden = false;
       $('home-banner-text').innerHTML = '<strong>Catching up.</strong> ' + waiting + ' ' +

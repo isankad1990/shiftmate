@@ -114,6 +114,52 @@ var SM = (function () {
       .map(function (s) { return { emp_id: s.emp_id, date: s.date }; });
   }
 
+  // ------------------------------------------------------------------ manager edits
+  /**
+   * The "Original value" to record for one manager edit of a Time log row.
+   *
+   * Apps Script hands an onEdit trigger **no usable `e.oldValue` and no `e.value` for a
+   * date/time cell** — proved in the real Sheet (M5b): changing a Time from 3:12 PM to
+   * 3:15 PM gave Original value "(empty)" and an Audit row with both values blank, while a
+   * text edit in the Action column came through fine. So a Time edit does not ask the event
+   * at all: it reads the **Tablet time** column, the moment the tablet recorded, which no
+   * manager ever edits. `e.oldValue` is only a fallback for a row that has no tablet time —
+   * one from before that column existed, or one a manager typed by hand.
+   *
+   * o = { added, single, isTime, tabletTime (the Tablet time cell as displayed), oldValue }
+   * fmtSerial(n) renders a spreadsheet date serial number (injected; Apps Script formats it),
+   * for the rare reply where `e.oldValue` is a serial rather than nothing at all.
+   */
+  function originalValue(o, fmtSerial) {
+    if (o.added) return '(added by manager)';
+    if (!o.single) return '(several cells changed)';
+    var old = o.oldValue === undefined || o.oldValue === null ? '' : String(o.oldValue).trim();
+    if (!o.isTime) return old === '' ? '(empty)' : old;
+    var tt = o.tabletTime === undefined || o.tabletTime === null ? '' : String(o.tabletTime).trim();
+    if (tt !== '') return tt;
+    if (/^\d+(\.\d+)?$/.test(old)) return (fmtSerial || String)(Number(old));
+    return old === '' ? '(not recorded)' : old;
+  }
+
+  /**
+   * Which Time log rows should have their Tablet time filled in when *Set up / repair* adds
+   * that column to a Sheet that was already running without it.
+   *
+   * Only rows the tablet wrote and no manager has touched: for those the Time cell still
+   * holds exactly what the tablet sent. A row a manager has edited holds a corrected time
+   * (the value it replaced is already in Original value), and a row a manager typed by hand
+   * never had a tablet time at all — both stay empty, so a later edit of them reads
+   * "(not recorded)" rather than claiming a tablet recorded something.
+   *
+   * rows: [{ row, event_id, time, tabletTime, edited }]  ->  [{ row, value: Date }]
+   */
+  function tabletTimeBackfill(rows) {
+    return (rows || []).filter(function (r) {
+      return !isDate(r.tabletTime) && isDate(r.time) && !r.edited &&
+        String(r.event_id || '').indexOf('manual-') !== 0;
+    }).map(function (r) { return { row: r.row, value: r.time }; });
+  }
+
   /** The four time cells of a shift: a Date, or 'No entry' / 'No break'. */
   function shiftCells(s) {
     var t = function (k) { return s[k] ? s[k].time : NE; };
@@ -158,6 +204,39 @@ var SM = (function () {
   }
 
   /**
+   * What a reply to the health call (`GET ?key=…`) means, as one plain sentence the owner can
+   * act on — or null when it really is this Sheet's web app answering `{"ok":true}`.
+   *
+   * It never shows the page that came back. A dead `/exec` id answers Google's "Sorry, unable
+   * to open the file" page: hundreds of lines of HTML that say nothing the HTTP code and this
+   * sentence do not say better. Pure, so every wrong link is pinned by a test.
+   */
+  function describeHealthReply(code, body) {
+    var text = String(body === undefined || body === null ? '' : body).trim();
+    var data = null;
+    if (text.charAt(0) === '{' || text.charAt(0) === '[') {
+      try { data = JSON.parse(text); } catch (err) { data = null; }
+    }
+    if (code === 200 && data && data.ok === true) return null;
+    if (data && data.error === 'bad key') {
+      return 'HTTP ' + code + ' — a ShiftMate web app answered, but it does not know this Sheet\'s ' +
+        'pairing key ("bad key"): the link belongs to another Sheet.';
+    }
+    if (data) {
+      return 'HTTP ' + code + ' — ShiftMate answered, but not ok (' +
+        (data.error ? String(data.error) : 'no "ok" in the reply') + ').';
+    }
+    if (code === 401 || code === 403) {
+      return 'HTTP ' + code + ' — access denied. In Deploy › Manage deployments › Edit, set Who has access: Anyone.';
+    }
+    if (code === 404) return 'HTTP 404 — nothing is deployed at that link.';
+    if (code >= 500) return 'HTTP ' + code + ' — Google had a problem answering. Try again in a minute.';
+    if (code !== 200) return 'HTTP ' + code + ' — that link did not answer as a web app.';
+    return 'HTTP 200 — a Google web page came back instead of ShiftMate. That is what a /exec link ' +
+      'answers when it is not the live deployment.';
+  }
+
+  /**
    * A fresh 8-digit pairing key. `rand` is injected (Math.random in Apps Script) so a test
    * can pin the ends of the range; one rule for both the first key and every later one.
    */
@@ -194,7 +273,9 @@ var SM = (function () {
     isDate: isDate, NE: NE, NB: NB, ACTIONS: ACTIONS, FIELD: FIELD,
     setLocalParts: setLocalParts, addDays: addDays, weekKeyOf: weekKeyOf, weekDays: weekDays,
     cutoffPassed: cutoffPassed, buildShifts: buildShifts, openShiftsBefore: openShiftsBefore,
-    looksLikeWebAppUrl: looksLikeWebAppUrl, newPairingKey: newPairingKey,
+    looksLikeWebAppUrl: looksLikeWebAppUrl, describeHealthReply: describeHealthReply,
+    newPairingKey: newPairingKey,
+    originalValue: originalValue, tabletTimeBackfill: tabletTimeBackfill,
     shiftCells: shiftCells,
     shiftStatus: shiftStatus, paidHours: paidHours, pinHash: pinHash,
     weeksDue: weeksDue, updateDue: updateDue,
