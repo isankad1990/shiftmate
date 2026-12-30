@@ -228,6 +228,9 @@ shows up inside the installed app too. Try to switch it off:
 > **Project configuration → General → Powered by Netlify badge** → turn it off → **Save**
 > (it takes effect on the next request; no redeploy needed)
 
+**Done on this project (30 Dec 2026):** the setting was there and the badge is off. It reaches the tablet
+with `APP_VERSION 1.0.0-rc3`, because the cached `index.html` still holds the old one — see below.
+
 - **If the setting is there, that is the end of it.** Free teams created **before 30 October 2026** can turn
   it off on any project.
 - **If it is locked**, this team was created on or after that date and the toggle needs a paid plan. The

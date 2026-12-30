@@ -6,6 +6,6 @@
  * here even though sw.js itself has not changed a byte.
  */
 'use strict';
-var APP_VERSION = '1.0.0-rc2';
+var APP_VERSION = '1.0.0-rc3';
 
 if (typeof module !== 'undefined') module.exports = { APP_VERSION: APP_VERSION };

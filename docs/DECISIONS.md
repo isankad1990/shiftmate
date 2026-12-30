@@ -43,9 +43,10 @@ to being overruled.
   Changing the API would mean changing both sides and the tests.
 - **`todayOnly()` is display only — sync always sends the whole outbox.** An unsent tap from an
   earlier day must still reach the Sheet.
-- **The 30-second sync skips the POST when nothing is waiting; the 5-minute heartbeat forces it.**
-  *(judgement call)* Posting every 30 seconds would burn Apps Script quota, but the Sheet still
-  needs to hear from an idle tablet or it reports it offline.
+- **The 30-second sync skips the POST when nothing is waiting; a heartbeat every 5 minutes forces
+  it.** *(judgement call)* Posting every 30 seconds would burn Apps Script quota, but the Sheet still
+  needs to hear from an idle tablet or it reports it offline. Since 1.0.0-rc3 one timer does both —
+  see "The heartbeat that never fired".
 - **A tablet sends one heartbeat the moment it starts up.** *(judgement call)* So a restarted
   tablet is not reported offline for five minutes.
 - **An immediate follow-up sync runs only after a pass that succeeded and left items.**
@@ -317,8 +318,57 @@ Everything in §4 of `docs/DEPLOY.md` passed on the Pixel Tablet emulator except
   for a Date made inside `Logic.gs`'s vm realm — every floored time would have been written to the
   .xlsx as a *string*, and `ISNUMBER` would have made the whole week "Not calculated".
 
+## The heartbeat that never fired (M5b, 1.0.0-rc3, 30 Dec 2026)
+
+- **Two timers whose periods divide into each other are one timer with a bug.** *(Isanka, M5b — found
+  on the emulator.)* `SMSync.start()` armed `setInterval(syncNow, 30 s)` and `setInterval(heartbeat,
+  5 min)` in the same tick. 300 000 is exactly ten times 30 000, so **every** heartbeat tick landed in
+  the same tick as a 30-second pass — and `setInterval` callbacks fire in the order they were armed, so
+  the 30-second pass always went first, set the in-flight flag and returned a promise that could only
+  clear that flag a macrotask later. The heartbeat then hit `if (running) return { skipped: 'already
+  running' }` and was dropped. It never emitted, so nothing on the screen or in the Sheet showed it had
+  happened. The only heartbeats that ever got through were the one at start-up and *Manager › Sync now*,
+  neither of which is on the 30-second grid — which is precisely what the Sheet's *Last seen* showed:
+  17:24:26 (start), 17:40:03 (Sync now), 17:42:25 (start), then nothing for two and a quarter hours.
+  The 10-minute bootstrap collided too and survived only because `refreshBootstrap` has no such guard,
+  which is why the staff list stayed fresh and nothing else looked wrong.
+- **Proved before it was fixed.** `tests/e2e/heartbeat.spec.js` installs Playwright's fake clock,
+  advances eleven minutes a minute at a time and counts the POSTs that carry no events: 0 before the
+  fix, 2 after. A second probe showed the mechanism itself —  `syncNow('timer')` followed in the same
+  tick by `heartbeat()` returns `{"skipped":"already running"}`, with
+  `HEARTBEAT_EVERY_MS % SYNC_EVERY_MS === 0`.
+- **A forced pass is never dropped; it waits its turn.** An ordinary pass arriving mid-sync can still be
+  thrown away — the pass in flight is sending the same outbox — but a forced one is the tablet
+  announcing itself, and there is no second chance for five minutes. It now chains onto the pass in
+  flight and runs after it. This also fixes *Manager › Sync now* answering "Could not reach the Sheet"
+  when all that happened was a timer pass starting in the same millisecond.
+- **One 30-second timer decides both jobs, by elapsed time, not by a second timer.** *(judgement call.)*
+  It asks "has the Sheet heard from us in the last 5 minutes?" and forces a post if not. Time elapsed is
+  what the Sheet actually cares about, and a timer that must survive to be correct is fragile: Chrome
+  freezes a page's timers while the screen sleeps, and the old design would then have waited up to a
+  full period after the tablet woke. `heartbeatDue()` is true the moment it wakes, so the next tick
+  posts. The tablet also asks on `visibilitychange`, so coming back from the lock screen reports in at
+  once instead of up to 30 seconds later.
+- **The clock is marked when a forced pass is *asked for*, not when one succeeds.** With no Wi-Fi a
+  tablet would otherwise retry every 30 seconds all day. One attempt per five minutes, online or off.
+- **"Last synced" in the footer means the last successful POST** — so a heartbeat moves it, and it says
+  the same thing the Sheet's *Last seen* says. A bootstrap is a read and does not move it: the owner's
+  Sheet learns nothing from a GET, and the footer sits beside "N waiting", where a line claiming
+  "synced" while taps are stuck would be a lie.
+- **A navigation is answered from the cache only for `/` and `/index.html`.** *(Isanka, M5b.)* The worker
+  used to answer *every* navigation with the cached `index.html`, so opening `js/version.js` in a browser
+  that had the worker showed the app — and that URL is the one way to read which release a tablet is
+  running. Any other navigation now falls through to the cache-first branch, which serves the real file
+  if we hold it. The home-screen icon opens `start_url` (`./`) and a reload asks for `index.html`, so
+  nothing an installed tablet does is outside those two; the paths are taken from the worker's own scope
+  rather than hard-coded, so the app still works served from a subfolder.
+
 ## The Netlify badge
 
+- **Settled: option 1 worked.** *(Isanka, 30 Dec 2026.)* This Free team is old enough, so
+  *Project configuration › General › Powered by Netlify badge* was simply turned off. It reaches the
+  tablets with `APP_VERSION 1.0.0-rc3`, for the reason in the last bullet below. Nothing else was needed —
+  no CSS hack and no CSP.
 - **Hosting is not changing over a badge.** *(Isanka, M5b.)* The floating **Powered by Netlify**
   badge in the bottom-right corner is a stray tap target on a pinned kiosk tablet, and it shows
   inside the installed app as well. What the research found, in the order to try it:

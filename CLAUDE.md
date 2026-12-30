@@ -78,6 +78,13 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
   `SM.floorMinute` (one place: `shiftCells`), so the owner can check the hours by hand from the
   times the report prints. The TEST report said 0.57 h for the week of 28 Dec; the printed times say
   0.61. The tablet uses the same rule. See `docs/DECISIONS.md` "Whole minutes".
+- M5b-4: the **5-minute heartbeat never fired on its own** (emulator, rc2). `HEARTBEAT_EVERY_MS` is an
+  exact multiple of `SYNC_EVERY_MS`, so every heartbeat tick shared a tick with a 30-second pass, hit the
+  in-flight guard and vanished. One 30-second timer now does both jobs by elapsed time, a forced pass
+  waits its turn instead of being dropped, and the service worker answers a navigation from the cache only
+  for `/` and `/index.html`. `APP_VERSION 1.0.0-rc3`; the Netlify badge is now off in Netlify settings and
+  reaches a tablet with this release. See `docs/DECISIONS.md` "The heartbeat that never fired".
 - **Next:** Isanka repastes `Logic.gs` + `Report.gs` + `Code.gs`, deploys a new version, runs
   **ShiftMate › Set up / repair** (it adds the Tablet time column), re-drops `app/` on Netlify, then repeats
-  `docs/DEPLOY.md` §3a/§3c and §4.8. The Netlify "Powered by Netlify" badge is still to be decided (§3c).
+  `docs/DEPLOY.md` §3a/§3c and §4.8 — including a quiet half hour, which must now produce heartbeats
+  (Tablet status "Last seen" moving on its own, with nobody touching the tablet).

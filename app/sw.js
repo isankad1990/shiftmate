@@ -53,6 +53,20 @@ var SHELL = [
 /** Hosts that answer the sync. Never cached, never intercepted. */
 var NEVER_CACHE = /(^|\.)(script\.google\.com|googleusercontent\.com)$/;
 
+/** The folder this worker was served from — '/' on Netlify, whatever it is in a test. */
+var ROOT = new URL('./', self.location.href).pathname;
+
+/**
+ * The app's own two addresses, and only those. The home-screen icon opens `start_url`
+ * ('./' in manifest.json) and a reload asks for index.html; nothing else on this origin is
+ * a screen. Answering EVERY navigation with index.html meant that opening a file by its
+ * URL — js/version.js, to read which release a tablet is on — showed the app instead of
+ * the file (M5b).
+ */
+function isAppRoute(pathname) {
+  return pathname === ROOT || pathname === ROOT + 'index.html';
+}
+
 self.addEventListener('install', function (event) {
   // reload:'reload' — the shell must come from the network, not from the HTTP cache that
   // may still hold the previous release's files
@@ -84,9 +98,10 @@ self.addEventListener('fetch', function (event) {
   if (NEVER_CACHE.test(url.hostname)) return;                 // Apps Script: never cached
   if (url.origin !== self.location.origin) return;            // anything else off-site
 
-  // A reload or an install launch asks for a document. The cached index.html answers it,
-  // whatever the path, so the app opens with no Wi-Fi.
-  if (request.mode === 'navigate') {
+  // A reload or an install launch asks for a document: the cached index.html answers it,
+  // so the app opens with no Wi-Fi. Any other navigation falls through to the cache-first
+  // branch below, which serves that file if we hold it and asks the network if we do not.
+  if (request.mode === 'navigate' && isAppRoute(url.pathname)) {
     event.respondWith(
       caches.match('index.html', { cacheName: CACHE_VERSION })
         .then(function (hit) { return hit || fetch(request); })

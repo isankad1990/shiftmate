@@ -122,6 +122,25 @@ test('nothing sent to Apps Script is ever cached', async ({ page }) => {
   expect(cached.filter((u) => u.includes('8851') || u.includes('8852'))).toEqual([]);
 });
 
+test('a file URL gets the file, not the app dressed up as one', async ({ page }) => {
+  await connect(page);
+  await controlled(page);
+
+  // typing js/version.js into the address bar is a navigation, and until 1.0.0-rc3 the
+  // worker answered every navigation with index.html — so the one way to read a tablet's
+  // release showed the app instead (M5b)
+  const file = await page.goto(`${ORIGIN}/js/version.js`);
+  const body = await file.text();
+  expect(body).toContain('APP_VERSION');
+  expect(body).not.toContain('<!doctype html');
+
+  // the app's own two addresses still open the app, worker and all
+  for (const route of ['/index.html', '/']) {
+    await page.goto(ORIGIN + route);
+    await page.waitForSelector('#screen-home:not([hidden])');
+  }
+});
+
 // ------------------------------------------------------------------ opening with no Wi-Fi
 
 test('with no Wi-Fi the tablet still opens, still knows the staff, and still takes a PIN',

@@ -61,7 +61,31 @@ Work one milestone at a time. At the end of each: run the tests, summarise what 
 - **Done when:** 35 backend tests, 89 app unit tests and 63 Playwright tests pass (they do), and the
   emulator run is repeated from §4.8.
 
+### M5b-3 — whole-minute rounding (code, done)
+- The report calculates on whole minutes: every tap time is floored in `SM.floorMinute`, called from
+  `SM.shiftCells`, so the owner can add the week up by hand from the times the report prints. The tablet
+  mirrors the rule in `SMState.floorMinute`.
+
+### M5b-4 — the heartbeat fix (code, done)
+- **The 5-minute heartbeat never fired on its own** (found on the emulator, 1.0.0-rc2): `HEARTBEAT_EVERY_MS`
+  is an exact multiple of `SYNC_EVERY_MS` and both timers were armed in the same tick, so every heartbeat
+  landed in the same tick as a 30-second pass, hit the in-flight guard and was dropped without a trace.
+  One 30-second timer now does both jobs and asks *how long since the Sheet last heard from us*; a forced
+  pass that arrives mid-sync waits its turn instead of being thrown away. `tests/e2e/heartbeat.spec.js`
+  advances a fake clock eleven minutes and counts the POSTs.
+- The service worker answers a navigation with the cached `index.html` **only for `/` and `/index.html`**;
+  a file URL gets the file.
+- `APP_VERSION` bumped to `1.0.0-rc3`, which is also how the switched-off Netlify badge reaches a tablet.
+- **Done when:** 41 backend tests, 94 app unit tests and the Playwright suite pass (they do), and the
+  emulator run is repeated from §4.8 — including a quiet half hour that must produce heartbeats.
+
 ## M6 — Hand-over prep
 - Real Galaxy Tab A11+: battery protection Maximum, app pinning, screen timeout, landscape lock.
+- **Screen timeout / stay awake.** Chrome freezes a page's timers while the screen is asleep, so a sleeping
+  tablet sends no heartbeat and the Sheet will call it offline. Decide one of: screen timeout set to the
+  longest the tablet offers (30 min) plus *Developer options › Stay awake while charging* with the tablet
+  always on its charger, or accept the gap and widen the backend's offline window. Check on the real device
+  that a heartbeat arrives within a minute of the screen coming back on (`SMSync` asks for one on
+  `visibilitychange` as well as on every 30-second tick).
 - Remove test data (`removeTestData`, delete `TestData.gs`), set Settings (shop name, owner email), real staff.
 - One-page guide for the owner: adding staff, fixing a forgotten time, where reports go.

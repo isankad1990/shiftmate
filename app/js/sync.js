@@ -18,7 +18,8 @@ var SMSync = (function () {
   var BOOTSTRAP_EVERY_MS = 10 * 60 * 1000;
   var MAX_CHAIN = 20;                 // stop the follow-up sync from looping without end
 
-  var running = false;
+  var current = null;       // the pass in flight, or null. One sync at a time.
+  var lastForcedAt = 0;     // when the server was last ASKED to notice us (sent or tried)
   var started = false;
   var listeners = [];
 
@@ -61,20 +62,12 @@ var SMSync = (function () {
   // ------------------------------------------------------------------ sync
   /**
    * One pass: send every waiting tap oldest first, delete exactly what came back in
-   * `accepted`. With opts.force it posts even when nothing is waiting — that is the
+   * `accepted`. With `force` it posts even when nothing is waiting — that is the
    * heartbeat, which the Sheet needs to know the tablet is alive.
    *
-   * CLAUDE.md rule 4: if the pass succeeded and the outbox is still not empty, go again
-   * at once (a tap made during a sync must not wait 30 s for the next timer). On failure
-   * we stop — the outbox stays full when the server is unreachable, and retrying straight
-   * away would spin.
+   * Never rejects: a failure comes back as { ok: false, error }.
    */
-  function syncNow(reason, opts) {
-    var force = !!(opts && opts.force);
-    var depth = (opts && opts.depth) || 0;
-    if (running) return Promise.resolve({ skipped: 'already running' });
-    running = true;
-
+  function onePass(force) {
     return SMDb.getConn().then(function (conn) {
       if (!conn) return { skipped: 'not set up' };
       return Promise.all([SMDb.allEvents(), buildStatus()]).then(function (r) {
@@ -97,20 +90,68 @@ var SMSync = (function () {
     }).catch(function (err) {
       var message = err && err.message ? err.message : String(err);
       return SMDb.setSync({ lastError: message }).then(function () { return { ok: false, error: message }; });
-    }).then(function (result) {
-      running = false;
+    });
+  }
+
+  /**
+   * A pass, plus the follow-up CLAUDE.md rule 4 asks for: if it succeeded and the outbox
+   * is still not empty, go again at once (a tap made during a sync must not wait 30 s for
+   * the next timer). On failure we stop — the outbox stays full when the server is
+   * unreachable, and retrying straight away would spin.
+   *
+   * The follow-up calls this, not syncNow(), so it is never turned away by the one-at-a-
+   * time guard below: it IS the pass in flight.
+   */
+  function chain(reason, force, depth) {
+    return onePass(force).then(function (result) {
       emit({ reason: reason, result: result });
       if (result && result.ok && depth < MAX_CHAIN) {
-        return SMDb.pendingInfo().then(function (p) {
-          return p.pending > 0 ? syncNow(reason + '+again', { depth: depth + 1 }) : result;
-        });
+        return SMDb.pendingInfo()
+          .then(function (p) { return p.pending > 0 ? chain(reason + '+again', false, depth + 1) : result; })
+          .catch(function () { return result; });
       }
       return result;
     });
   }
 
+  /**
+   * One sync at a time. An ordinary pass that arrives while another is running is simply
+   * dropped — the one in flight sends the same outbox.
+   *
+   * A FORCED pass is different: it waits its turn and then goes. Dropping it was the
+   * 1.0.0-rc2 bug — HEARTBEAT_EVERY_MS is an exact multiple of SYNC_EVERY_MS, so every
+   * heartbeat tick landed in the same tick as a 30-second pass, saw the in-flight flag and
+   * vanished without a trace. See docs/DECISIONS.md "The heartbeat that never fired".
+   */
+  function syncNow(reason, opts) {
+    var force = !!(opts && opts.force);
+    if (force) lastForcedAt = Date.now();
+    if (current) {
+      if (!force) return Promise.resolve({ skipped: 'already running' });
+      // .catch first: a forced pass must still go even if the one it is waiting for broke
+      return current.catch(function () { /* its own result, not ours */ })
+        .then(function () { return syncNow(reason, opts); });
+    }
+    var mine = chain(reason, force, (opts && opts.depth) || 0).then(function (result) {
+      if (current === mine) current = null;
+      return result;
+    });
+    current = mine;
+    return mine;
+  }
+
   /** CLAUDE.md rule 8: every 5 minutes, even with an empty outbox. */
   function heartbeat() { return syncNow('heartbeat', { force: true }); }
+
+  /**
+   * Is the Sheet owed a heartbeat? Asked on every 30-second tick rather than armed on a
+   * second timer of its own, because elapsed time is the thing that matters: Chrome
+   * freezes timers while the tablet's screen is asleep, and a tablet coming back has to
+   * report in at once, not up to five minutes later.
+   */
+  function heartbeatDue(now) {
+    return (now || Date.now()) - lastForcedAt >= HEARTBEAT_EVERY_MS;
+  }
 
   /** Network failures read as "Failed to fetch"; the manager needs something it can act on. */
   function friendlyError(err) {
@@ -196,13 +237,26 @@ var SMSync = (function () {
     });
   }
 
+  /**
+   * One timer decides both jobs, every 30 seconds: send what is waiting, and if the Sheet
+   * has not heard from us for five minutes, post anyway. Two separate timers is what broke
+   * in 1.0.0-rc2 — see syncNow() above.
+   */
+  function tick() {
+    if (heartbeatDue()) return heartbeat();
+    return syncNow('timer');
+  }
+
   function start() {
     if (started) return;
     started = true;
     window.addEventListener('online', function () { syncNow('online'); refreshBootstrap(); });
     window.addEventListener('offline', function () { emit({ reason: 'offline' }); });
-    setInterval(function () { syncNow('timer'); }, SYNC_EVERY_MS);
-    setInterval(heartbeat, HEARTBEAT_EVERY_MS);
+    // Back from a sleeping screen or from the background: report in now, not in 30 s.
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && heartbeatDue()) heartbeat();
+    });
+    setInterval(tick, SYNC_EVERY_MS);
     setInterval(refreshBootstrap, BOOTSTRAP_EVERY_MS);
   }
 
@@ -211,7 +265,8 @@ var SMSync = (function () {
     BOOTSTRAP_EVERY_MS: BOOTSTRAP_EVERY_MS,
     health: health, fetchBootstrap: fetchBootstrap, postBatch: postBatch, buildStatus: buildStatus,
     testConnection: testConnection, saveConnection: saveConnection, friendlyError: friendlyError,
-    syncNow: syncNow, heartbeat: heartbeat, refreshBootstrap: refreshBootstrap, record: record,
+    syncNow: syncNow, heartbeat: heartbeat, heartbeatDue: heartbeatDue,
+    refreshBootstrap: refreshBootstrap, record: record,
     onChange: onChange, start: start,
   };
 })();

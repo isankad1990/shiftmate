@@ -53,6 +53,7 @@ function pinHashFor(key, empId, pin) {
  *
  * state.sheet   the Time log: one row per stored event, in arrival order
  * state.posts   how many POSTs arrived
+ * state.heartbeats  how many of those carried no events at all (CLAUDE.md rule 8)
  * state.loseNextReply  write the row but drop the reply, to test a re-send
  * state.failNext       answer the next POST with ok:false
  * state.omitOpenShifts  leave openShifts out, like a web app deployed before M5
@@ -67,6 +68,7 @@ function start(options) {
   const state = {
     sheet: [],
     posts: 0,
+    heartbeats: 0,
     bootstraps: 0,
     loseNextReply: false,
     failNext: false,
@@ -159,6 +161,7 @@ function start(options) {
 
       state.lastDevice = body.device;
       state.lastStatus = body.status || null;
+      if (!(body.events || []).length) state.heartbeats++;   // a status with no taps
 
       const have = new Set(state.sheet.map((r) => r.event_id));
       const accepted = [];
