@@ -133,6 +133,41 @@ test('worked minutes: a finished shift stops at Out, and two shifts add up', () 
   assert.strictEqual(S.workedMinutes(evs, nz(9, '18:00')), 210);
 });
 
+// ------------------------------------------------------------------ whole minutes (M5b)
+// The payroll rule (docs/DECISIONS.md "Whole minutes"): the seconds are dropped before anything
+// is counted, here as in the weekly report, so the tablet can never show hours the report
+// disagrees with — and "so far today" is what a person gets from the times on the screen.
+test('whole minutes: "so far today" is what the weekly report pays for the same taps', () => {
+  // Aroha's shift from the TEST report: in 2:27:23, break 2:28:24-2:29:46, out 2:35:00 pm
+  const evs = [ev('in', '14:27:23'), ev('break_start', '14:28:24'), ev('break_end', '14:29:46'), ev('out', '14:35:00')];
+  const mins = S.workedMinutes(evs, nz(9, '17:00'));
+  assert.strictEqual(mins, 7);                                     // 2:35 − 2:27, less the 2:28-2:29 break
+  assert.strictEqual(S.fmtDuration(mins), '7 m');
+  const theirs = SM.buildShifts(evs.map((e) => ({ ...e })));
+  assert.strictEqual(Math.round(mins / 60 * 100) / 100, SM.paidHours(theirs[0]));   // 0.12 h both sides
+});
+
+test('whole minutes: a shift still running counts to the minute on the clock', () => {
+  const evs = [ev('in', '08:31:40')];
+  // 8:31:40 shows as 8:31 and 12:52:05 as 12:52, so the tile must say 4 h 21 m — not 4 h 20 m
+  assert.strictEqual(S.workedMinutes(evs, nz(9, '12:52:05')), 4 * 60 + 21);
+  assert.strictEqual(S.fmtDuration(S.workedMinutes(evs, nz(9, '12:52:05'))), '4 h 21 m');
+});
+
+test('whole minutes: in and out inside one minute is nothing; so is a break inside one', () => {
+  assert.strictEqual(S.workedMinutes([ev('in', '09:00:05'), ev('out', '09:00:45')], nz(9, '17:00')), 0);
+  const evs = [ev('in', '09:00:10'), ev('break_start', '12:30:05'), ev('break_end', '12:30:45'), ev('out', '17:00:50')];
+  assert.strictEqual(S.workedMinutes(evs, nz(9, '18:00')), 8 * 60);   // 9:00 to 17:00, 0-minute break
+});
+
+test('whole minutes: the times on My day are truncated, never rounded up', () => {
+  assert.strictEqual(S.fmtTime(nz(9, '07:58:59.999')), '7:58 am');
+  assert.strictEqual(S.todaySteps([ev('in', '08:31:55')])[0].time, '8:31 am');
+  assert.strictEqual(S.todayList([ev('in', '08:31:55')])[0].text, '8:31 am');
+  assert.strictEqual(S.confirmText('in', nz(9, '08:31:55')), 'Clocked in 8:31 am');
+  assert.strictEqual(S.statusLine(S.statusOf([ev('in', '08:31:55')])), 'Working · in 8:31 am');
+});
+
 // ------------------------------------------------------------------ taps the tablet creates
 test('no_break is stamped 1 ms before the matching out', () => {
   const [noBreak, out] = S.noBreakPair('E001', nz(9, '12:52'), 'u1', 'u2');
@@ -454,6 +489,24 @@ test('the open shift the buttons use is the last shift the backend would build',
   const mine = S.shiftsOf(events);
   assert.strictEqual(mine.length, theirs.length);
   assert.strictEqual(S.openShiftOf(mine).break_start.event_id, theirs[theirs.length - 1].break_start.event_id);
+});
+
+// The whole-minute payroll rule is two copies as well — SM.floorMinute in backend/Logic.gs and
+// SMState.floorMinute here — because the backend file is not shipped to the tablet. If they ever
+// disagreed, the tablet would show one number of hours and the report would pay another.
+test('tablet and backend drop the seconds the same way', () => {
+  ['14:27:23', '14:27:00', '14:27:59.999', '00:00:30', '23:59:59.999', '12:30:45', '09:00:00.001']
+    .forEach((hms) => {
+      const t = nz(9, hms);
+      assert.strictEqual(S.floorMinute(t).toISOString(), SM.floorMinute(t).toISOString(), hms);
+      assert.strictEqual(S.floorMinute(t).getUTCSeconds(), 0, hms);
+      assert.strictEqual(S.floorMinute(t).getUTCMilliseconds(), 0, hms);
+    });
+  // and both hand anything that is not a time straight back, so 'No entry' passes through
+  [null, undefined, 'No entry', new Date(NaN)].forEach((x) => {
+    assert.strictEqual(S.floorMinute(x), x, String(x));
+    assert.strictEqual(SM.floorMinute(x), x, String(x));
+  });
 });
 
 // The Sheet refuses a web app link with SM.looksLikeWebAppUrl before it health-checks it, and

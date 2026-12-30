@@ -269,6 +269,54 @@ Everything in §4 of `docs/DEPLOY.md` passed on the Pixel Tablet emulator except
   is pure, so every wrong link (HTML page, `bad key`, 401/403, 404, 5xx, empty) is pinned by a test
   and each one names its own fix.
 
+## Whole minutes (M5b, 30 Dec 2026)
+
+- **The weekly report calculates on whole minutes: every tap time is floored to the minute —
+  seconds dropped — before any calculation.** *(Isanka, M5b — client-facing payroll rule.)* The
+  report prints times to the minute, so the owner has to be able to check the hours by hand from
+  what is printed. With the seconds still counted, they could not. The real TEST report for the
+  week of 28 Dec proved it:
+
+  | Who | Taps | Report said | By hand from the printed times |
+  |---|---|---|---|
+  | Aroha | in 2:27:23, break 2:28:24–2:29:46, out 2:35:00 | 0.10 | 2:35 − 2:27 − 1 min = 7 min = **0.12** |
+  | Ben | 2:32:55 – 2:33:38, no break | 0.01 | 2:33 − 2:32 = 1 min = **0.02** |
+  | Tom | in 2:37:27, break 2:38:44–2:48:56, out 3:15:00 | 0.46 | 3:15 − 2:37 − 10 min = 28 min = **0.47** |
+  | | | total 0.57 | total **0.61** |
+
+  The few cents are not the point. A report the owner cannot add up is.
+- **Rounding down, not to the nearest minute.** *(judgement call.)* It is what the printed time
+  already says — 2:27:59 shows as 2:27 — so flooring is the only rule under which the sheet agrees
+  with its own times. It also never pays for a minute nobody worked. A shift loses under a minute
+  at each end at worst; on a 10-person shop that is noise, and it is the same rule every week.
+- **The seconds are dropped in exactly one place: `SM.floorMinute`, called by `SM.shiftCells`.**
+  Both the Daily log's time cells and `SM.paidHours` read `shiftCells`, so the spreadsheet formulas
+  calculate on precisely the values they display, and nothing can drift between the cells, the
+  formulas and the email. Putting it in the formulas instead would have meant the cells still held
+  seconds and the sheet would look like it was lying.
+- **`buildShifts` still groups on the exact times.** The 2-minute double-tap rule and the `no_break`
+  stamped 1 ms before its `out` are about *which* shift a tap belongs to, not about hours; flooring
+  before grouping would have changed those answers for no reason. So an `out` at 1:35:00 pm still
+  pays to 1:35 even though its `no_break` partner (1:34:59.999) falls in the minute before — pinned
+  by a test.
+- **The Time log keeps the exact time, seconds and all.** Only the report and anything calculated
+  from it round. `Tablet time` and the audit trail exist to say precisely what the tablet recorded,
+  and a manager correcting a time needs the real one to compare with.
+- **The tablet uses the same rule** (`SMState.floorMinute`, mirrored like `buildShifts` and
+  `looksLikeWebAppUrl`, with `tests/state.test.js` asserting the two agree). "4 h 21 m so far today"
+  is counted between floored taps *and* a floored clock, so it is what a person gets by subtracting
+  the times on the screen, and a finished shift adds up to exactly what the report pays. The times
+  themselves were already whole minutes — `fmtTime` reads the minute field and never rounds up.
+- **The report says so in writing.** The Daily log's "how to read this sheet" note and the Summary
+  footnote both state that times are counted to the whole minute and seconds are not counted, so
+  the rule is the owner's to check rather than ours to remember.
+- **`backend/test/validate_report_xlsx.py` now checks this week too** (`model_evidence.json`
+  alongside `model_sample.json`). Its numbers only come out right if the cells hold floored times,
+  so LibreOffice recalculating the real formulas is the spreadsheet's own answer, not ours.
+  Writing it found a second bug: the test's JSON replacer used `instanceof Date`, which is false
+  for a Date made inside `Logic.gs`'s vm realm — every floored time would have been written to the
+  .xlsx as a *string*, and `ISNUMBER` would have made the whole week "Not calculated".
+
 ## The Netlify badge
 
 - **Hosting is not changing over a badge.** *(Isanka, M5b.)* The floating **Powered by Netlify**

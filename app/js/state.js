@@ -14,6 +14,7 @@ var SMState = (function () {
   var DUP_MS = 2 * 60 * 1000;          // must stay equal to DUP_MS in backend/Logic.gs
   var CATCH_UP_MS = 2 * 60 * 1000;     // how long a waiting entry may sit before we mention it
   var DRIFT_MS = 2 * 60 * 1000;        // tablet clock vs serverTime: more than this is worth a warning
+  var MIN_MS = 60 * 1000;              // the payroll rule: seconds are dropped before any sum
   var TZ = 'Pacific/Auckland';
   var LABEL = { in: 'In', break_start: 'Break start', break_end: 'Break end', out: 'Out' };
   var DOW_NAME = [null, 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
@@ -42,6 +43,19 @@ var SMState = (function () {
 
   // ------------------------------------------------------------------ small helpers
   function isDate(x) { return Object.prototype.toString.call(x) === '[object Date]' && !isNaN(x); }
+
+  /**
+   * A tap time with the seconds dropped — the same payroll rule the weekly report uses
+   * (docs/DECISIONS.md "Whole minutes"), mirrored from SM.floorMinute in backend/Logic.gs so
+   * the tablet can never show hours the report disagrees with. The times on screen are already
+   * to the minute (fmtTime reads the minute field), so this is for the arithmetic:
+   * workedMinutes counts between floored times, exactly as a person would read them off.
+   * tests/state.test.js runs both copies over the same times and asserts they agree.
+   */
+  function floorMinute(t) {
+    if (!isDate(t)) return t;
+    return new Date(Math.floor(t.getTime() / MIN_MS) * MIN_MS);
+  }
 
   /** Nothing is not a time: new Date(null) would quietly be 1 January 1970. */
   function toDate(v) {
@@ -182,22 +196,28 @@ var SMState = (function () {
     return 'Not in yet';
   }
 
-  /** Minutes worked so far today, over every shift. A break in progress stops the clock. */
+  /**
+   * Minutes worked so far today, over every shift. A break in progress stops the clock.
+   *
+   * Every time here is floored to the minute first — the taps and the clock it is measured
+   * against — so "4 h 21 m so far today" is what a person gets by subtracting the times the
+   * tablet is showing, and a finished shift adds up to exactly what the weekly report pays.
+   */
   function workedMinutes(events, now) {
-    var n = toDate(now), total = 0;
+    var n = floorMinute(toDate(now)), total = 0;
     shiftsOf(events).forEach(function (s) {
-      var start = shiftStart(s);
+      var start = floorMinute(shiftStart(s));
       if (!start) return;
-      var end = s.out ? s.out.time : n;
+      var end = s.out ? floorMinute(s.out.time) : n;
       if (end <= start) return;
       var brk = 0;
       if (s.break_start) {
-        var bEnd = s.break_end ? s.break_end.time : end;
-        brk = Math.max(0, Math.min(bEnd, end) - s.break_start.time);
+        var bEnd = s.break_end ? floorMinute(s.break_end.time) : end;
+        brk = Math.max(0, Math.min(bEnd, end) - floorMinute(s.break_start.time));
       }
       total += Math.max(0, (end - start) - brk);
     });
-    return Math.floor(total / 60000);
+    return Math.floor(total / MIN_MS);
   }
 
   /**
@@ -411,7 +431,8 @@ var SMState = (function () {
   // ------------------------------------------------------------------ formatting
   function two(n) { return (n < 10 ? '0' : '') + n; }
 
-  /** "7:58 am", in shop time. */
+  /** "7:58 am", in shop time — whole minutes, because `parts` reads the minute and the seconds
+   *  are simply not in it (never rounded up; 7:58:59 is 7:58, as SM.floorMinute has it too). */
   function fmtTime(d) {
     if (!d) return '';
     var p = parts(toDate(d));
@@ -446,7 +467,7 @@ var SMState = (function () {
 
   return {
     ACTIONS: ACTIONS, DUP_MS: DUP_MS, CATCH_UP_MS: CATCH_UP_MS, DRIFT_MS: DRIFT_MS, LABEL: LABEL,
-    setLocalParts: setLocalParts, day: day,
+    setLocalParts: setLocalParts, day: day, floorMinute: floorMinute,
     merge: merge, todayOnly: todayOnly, forEmployee: forEmployee,
     shiftsOf: shiftsOf, openShiftOf: openShiftOf, shiftStart: shiftStart,
     nextAction: nextAction, statusOf: statusOf, statusLine: statusLine,

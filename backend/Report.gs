@@ -8,6 +8,10 @@
  * Cell: { v, fmt, bg, fc, bold, italic, note, align, wrap }  — v may be:
  *   a number/string, a formula string starting with '=', a Date (a time of day),
  *   or { $day: 'YYYY-MM-DD' } (a calendar date).
+ *
+ * Every time cell comes from SM.shiftCells, which drops the seconds, so the Daily log's
+ * formulas calculate on precisely the minutes they print and the owner can check the hours
+ * by hand (docs/DECISIONS.md "Whole minutes").
  */
 var SMReport = (function () {
   var C = {
@@ -58,7 +62,9 @@ var SMReport = (function () {
       dl.rows.push([cell(l[0], { bg: l[1], fc: l[2], bold: true, align: 'center' }), cell(l[3])]);
       dl.merges.push([6 + i, 2, 1, 10]);
     });
-    dl.rows.push([cell('Paid hours = (Out − In) − (Break end − Break start), in decimal hours (7.50 = 7 h 30 m).', { fc: C.muted, size: 9 })]);
+    dl.rows.push([cell('Paid hours = (Out − In) − (Break end − Break start), in decimal hours (7.50 = 7 h 30 m). ' +
+      'Times are counted to the whole minute — seconds are not counted — so the hours add up exactly from the times shown here.',
+      { fc: C.muted, size: 9 })]);
     dl.rows.push([]);
     dl.rows.push(['Date', 'Employee ID', 'Employee', 'In', 'Break start', 'Break end', 'Out',
                   'Break (min)', 'Paid hours', 'Status', 'Manager notes'].map(hdr));
@@ -139,7 +145,7 @@ var SMReport = (function () {
     sm.rows.push(totals);
     sm.rows.push([]);
     ['Total paid hours counts complete days only. Days marked “Incomplete – No entry” are left out until the time is corrected; a corrected time arrives in an updated report.',
-     'Break (min) and Paid hours are calculated on the Daily log sheet. Paid hours are decimal hours (7.50 = 7 h 30 m).']
+     'Break (min) and Paid hours are calculated on the Daily log sheet, to the whole minute (seconds are not counted). Paid hours are decimal hours (7.50 = 7 h 30 m).']
       .forEach(function (t, i) {
         sm.rows.push([cell(t, { fc: C.muted, size: 9 })]);
         sm.merges.push([tr + 2 + i, 1, 1, 9]);

@@ -15,6 +15,28 @@ var SM = (function () {
 
   function isDate(x) { return Object.prototype.toString.call(x) === '[object Date]' && !isNaN(x); }
 
+  // ------------------------------------------------------------------ whole minutes
+  var MIN_MS = 60 * 1000;
+
+  /**
+   * A tap time with the seconds dropped — the payroll rule (docs/DECISIONS.md "Whole minutes").
+   *
+   * The report shows times to the minute, so the owner has to be able to add the hours up by
+   * hand from what is printed. Seconds made that impossible: Aroha's 14:27:23 -> 14:35:00 with a
+   * 14:28:24-14:29:46 break came out as 0.10 h while the displayed 2:27, 2:28-2:29, 2:35 say
+   * 7 min = 0.12 h. So every calculation starts from the floored time.
+   *
+   * This is the ONE place that drops the seconds in the backend: `shiftCells` calls it, and both
+   * the Daily log's time cells and `paidHours` come from `shiftCells`, so the sheet's formulas
+   * compute on exactly the values they display. The Time log itself is untouched — it keeps the
+   * exact moment the tablet recorded, which is what `Tablet time` and the audit trail are for.
+   * `app/js/state.js` has the same function, and `tests/state.test.js` asserts the two agree.
+   */
+  function floorMinute(t) {
+    if (!isDate(t)) return t;
+    return new Date(Math.floor(t.getTime() / MIN_MS) * MIN_MS);
+  }
+
   var localParts = null;
   function setLocalParts(fn) { localParts = fn; }
   function day(date) { return localParts(date).date; }
@@ -160,9 +182,12 @@ var SM = (function () {
     }).map(function (r) { return { row: r.row, value: r.time }; });
   }
 
-  /** The four time cells of a shift: a Date, or 'No entry' / 'No break'. */
+  /**
+   * The four time cells of a shift: a Date floored to the whole minute, or 'No entry' / 'No break'.
+   * Everything the report calculates comes from here, so the seconds are dropped once, in one place.
+   */
   function shiftCells(s) {
-    var t = function (k) { return s[k] ? s[k].time : NE; };
+    var t = function (k) { return s[k] ? floorMinute(s[k].time) : NE; };
     var noBreak = s.noBreak && !s.break_start && !s.break_end;
     return {
       in: t('in'),
@@ -180,7 +205,10 @@ var SM = (function () {
     return 'Complete';
   }
 
-  /** Same rule as the spreadsheet formula, for tests and checks. */
+  /**
+   * Same rule as the spreadsheet formula, for tests and checks: whole minutes in, decimal hours
+   * out. It reads `shiftCells`, so it is working on the same floored times the report prints.
+   */
   function paidHours(s) {
     var c = shiftCells(s);
     if (!(isDate(c.in)) || !(isDate(c.out))) return null;
@@ -271,7 +299,7 @@ var SM = (function () {
 
   return {
     isDate: isDate, NE: NE, NB: NB, ACTIONS: ACTIONS, FIELD: FIELD,
-    setLocalParts: setLocalParts, addDays: addDays, weekKeyOf: weekKeyOf, weekDays: weekDays,
+    setLocalParts: setLocalParts, floorMinute: floorMinute, addDays: addDays, weekKeyOf: weekKeyOf, weekDays: weekDays,
     cutoffPassed: cutoffPassed, buildShifts: buildShifts, openShiftsBefore: openShiftsBefore,
     looksLikeWebAppUrl: looksLikeWebAppUrl, describeHealthReply: describeHealthReply,
     newPairingKey: newPairingKey,

@@ -134,6 +134,134 @@ test('unknown actions and missing times are ignored', () => {
   assert.strictEqual(s.length, 0);
 });
 
+// ------------------------------------------------------------------ whole minutes (M5b)
+// The payroll rule (docs/DECISIONS.md "Whole minutes"): every tap is floored to the minute
+// before anything is calculated, because the report prints times to the minute and the owner
+// has to be able to check the hours by hand from what is printed.
+//
+// The numbers below are the real ones from the TEST report for the week of 28 Dec 2026, which
+// still counted the seconds: it said 0.10 / 0.01 / 0.46, total 0.57, while the times it printed
+// say 0.12 / 0.02 / 0.47, total 0.61. The few cents are not the point — a report the owner
+// cannot add up is.
+const nzs = (d, hms) => new Date(`2026-12-${String(d).padStart(2, '0')}T${hms}+13:00`);
+let m = 0;
+const sev = (emp, action, hms, d = 30) => ({ event_id: `m${++m}`, emp_id: emp, action, time: nzs(d, hms) });
+
+// shop-local h:mm exactly as the 'h:mm am/pm' cell shows it, as minutes past midnight
+const nzHM = new Intl.DateTimeFormat('en-GB', { timeZone: 'Pacific/Auckland', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const shown = (v) => {
+  const p = Object.fromEntries(nzHM.formatToParts(v).map((x) => [x.type, x.value]));
+  return +p.hour * 60 + +p.minute;
+};
+
+test('whole minutes: seconds are dropped, never rounded up', () => {
+  const iso = (v) => SM.floorMinute(v).toISOString();
+  assert.strictEqual(iso(nzs(30, '14:27:23')), nzs(30, '14:27:00').toISOString());
+  assert.strictEqual(iso(nzs(30, '14:27:59.999')), nzs(30, '14:27:00').toISOString());
+  assert.strictEqual(iso(nzs(30, '14:27:00')), nzs(30, '14:27:00').toISOString());
+  // anything that is not a time comes back untouched, so shiftCells can hand 'No entry' through
+  assert.strictEqual(SM.floorMinute('No entry'), 'No entry');
+  assert.strictEqual(SM.floorMinute(null), null);
+  assert.strictEqual(SM.floorMinute(undefined), undefined);
+});
+
+test('whole minutes: the TEST report week of 28 Dec adds up to 0.61, not 0.57', () => {
+  const evs = [
+    // Aroha — in 2:27:23 pm, break 2:28:24-2:29:46, out 2:35:00 pm
+    sev('E001', 'in', '14:27:23'), sev('E001', 'break_start', '14:28:24'),
+    sev('E001', 'break_end', '14:29:46'), sev('E001', 'out', '14:35:00'),
+    // Ben — in 2:32:55 pm, out 2:33:38 pm with no break (no_break 1 ms before the out)
+    sev('E002', 'in', '14:32:55'), sev('E002', 'no_break', '14:33:37.999'), sev('E002', 'out', '14:33:38'),
+    // Tom — in 2:37:27 pm, break 2:38:44-2:48:56, out 3:15:00 pm
+    sev('E006', 'in', '14:37:27'), sev('E006', 'break_start', '14:38:44'),
+    sev('E006', 'break_end', '14:48:56'), sev('E006', 'out', '15:15:00'),
+  ];
+  const shifts = SM.buildShifts(evs);
+  const paid = {};
+  shifts.forEach((x) => { paid[x.emp_id] = SM.paidHours(x); });
+  assert.deepStrictEqual(paid, { E001: 0.12, E002: 0.02, E006: 0.47 });
+  assert.strictEqual(Math.round(Object.keys(paid).reduce((a, k) => a + paid[k], 0) * 100) / 100, 0.61);
+
+  // the times the report prints: the seconds are gone from the cells themselves
+  const cells = shifts.map((x) => SM.shiftCells(x));
+  assert.deepStrictEqual([...cells.map((c) => shown(c.in))], [14 * 60 + 27, 14 * 60 + 32, 14 * 60 + 37]);
+  assert.deepStrictEqual([...cells.map((c) => shown(c.out))], [14 * 60 + 35, 14 * 60 + 33, 15 * 60 + 15]);
+  cells.forEach((c) => ['in', 'out'].forEach((k) => {
+    assert.strictEqual(c[k].getUTCSeconds(), 0, k);
+    assert.strictEqual(c[k].getUTCMilliseconds(), 0, k);
+  }));
+
+  // and what a person gets with a pen from those printed times is the same number
+  shifts.forEach((x, i) => {
+    const c = cells[i];
+    const brk = SM.isDate(c.break_start) && SM.isDate(c.break_end) ? shown(c.break_end) - shown(c.break_start) : 0;
+    const byHand = Math.round(((shown(c.out) - shown(c.in)) - brk) / 60 * 100) / 100;
+    assert.strictEqual(byHand, paid[x.emp_id], x.emp_id);
+  });
+  // the Break (min) column, from the same printed times
+  assert.deepStrictEqual([...cells.map((c) => (SM.isDate(c.break_start) ? shown(c.break_end) - shown(c.break_start) : 0))],
+    [1, 0, 10]);
+
+  // handed to validate_report_xlsx.py, which recalculates the real formulas in LibreOffice: this
+  // week is in there because its numbers only come out right if the cells hold floored times
+  const employees = [['E001', 'Aroha Ngata'], ['E002', 'Ben Carter'], ['E006', 'Tom Reid']]
+    .map(([id, name]) => ({ id, name, active: true }));
+  const model = R.buildReportModel({ SM, employees, shifts, audit: [],
+    meta: { shopName: '[SHOP NAME]', weekLabel: 'Mon 28 Dec 2026 – Sun 3 Jan 2027',
+            generatedLabel: 'Wed 30 Dec 2026, 2:40 pm', version: 1 } });
+  const expected = shifts.map((x) => ({ emp: x.emp_id, date: x.date, paid: SM.paidHours(x), status: SM.shiftStatus(x) }));
+  // not `instanceof Date`: Logic.gs runs in its own vm realm, and a Date it made (shiftCells
+  // floors the seconds off, so every time cell is one) fails that test and would be written out
+  // as a plain string — which the spreadsheet then cannot calculate with
+  const replacer = function (k, v) {
+    return Object.prototype.toString.call(this[k]) === '[object Date]' ? { $t: this[k].toISOString() } : v;
+  };
+  fs.writeFileSync(path.join(__dirname, 'model_evidence.json'), JSON.stringify({ model, expected }, replacer, 1));
+});
+
+test('whole minutes: the Daily log cells the report writes hold the floored times', () => {
+  const evs = [sev('E001', 'in', '14:27:23'), sev('E001', 'break_start', '14:28:24'),
+               sev('E001', 'break_end', '14:29:46'), sev('E001', 'out', '14:35:00')];
+  const shifts = SM.buildShifts(evs);
+  const model = R.buildReportModel({ SM, employees: [{ id: 'E001', name: 'Aroha Ngata', active: true }],
+    shifts, audit: [], meta: { shopName: 'S', weekLabel: 'W', generatedLabel: 'G', version: 1 } });
+  const dl = model.sheets.filter((x) => x.name === 'Daily log')[0];
+  const row = dl.rows[model.dailyLogRange[0] - 1];        // In, Break start, Break end, Out are columns D-G
+  assert.deepStrictEqual([...row.slice(3, 7).map((c) => shown(c.v))],
+    [14 * 60 + 27, 14 * 60 + 28, 14 * 60 + 29, 14 * 60 + 35]);
+  row.slice(3, 7).forEach((c) => assert.strictEqual(c.v.getUTCSeconds(), 0));
+  // the sheet's own formula works on D-G, so it calculates on exactly those minutes
+  assert.ok(String(row[8].v).indexOf('=IF(OR(NOT(ISNUMBER(D12)),NOT(ISNUMBER(G12)))') === 0, String(row[8].v));
+  assert.strictEqual(SM.paidHours(shifts[0]), 0.12);
+});
+
+test('whole minutes: in and out in the same minute is no paid time at all', () => {
+  const s = SM.buildShifts([sev('E1', 'in', '09:00:05'), sev('E1', 'no_break', '09:00:44.999'),
+                            sev('E1', 'out', '09:00:45')]);
+  assert.strictEqual(s.length, 1);
+  assert.strictEqual(SM.shiftStatus(s[0]), 'No break');
+  assert.strictEqual(SM.paidHours(s[0]), 0);
+});
+
+test('whole minutes: a break inside one minute is a 0-minute break, not 40 seconds', () => {
+  const s = SM.buildShifts([sev('E1', 'in', '09:00:10'), sev('E1', 'break_start', '12:30:05'),
+                            sev('E1', 'break_end', '12:30:45'), sev('E1', 'out', '17:00:50')]);
+  const c = SM.shiftCells(s[0]);
+  assert.strictEqual(shown(c.break_end) - shown(c.break_start), 0);
+  assert.strictEqual(c.break_start.getTime(), c.break_end.getTime());
+  assert.strictEqual(SM.paidHours(s[0]), 8);                       // 9:00 to 17:00, nothing taken off
+});
+
+test('whole minutes: the no_break 1 ms before an Out never shaves a minute off the shift', () => {
+  // the Out lands exactly on the minute, so its no_break partner is in the minute before it
+  const s = SM.buildShifts([sev('E1', 'in', '13:00:00'), sev('E1', 'no_break', '13:34:59.999'),
+                            sev('E1', 'out', '13:35:00')]);
+  assert.strictEqual(s.length, 1);
+  assert.strictEqual(SM.shiftStatus(s[0]), 'No break');
+  assert.strictEqual(shown(SM.shiftCells(s[0]).out), 13 * 60 + 35);
+  assert.strictEqual(SM.paidHours(s[0]), 0.58);                    // 35 min, not 34
+});
+
 // ------------------------------------------------------------------ PIN hash
 test('PIN hash matches Node and browser SHA-256 hex', async () => {
   const toSigned = (buf) => Array.from(buf).map((b) => (b > 127 ? b - 256 : b));   // like Apps Script bytes
@@ -168,7 +296,12 @@ test('report model for the sample week', () => {
 
   // expected values for the xlsx check
   const expected = shifts.map((s) => ({ emp: s.emp_id, date: s.date, paid: SM.paidHours(s), status: SM.shiftStatus(s) }));
-  const replacer = function (k, v) { return this[k] instanceof Date ? { $t: this[k].toISOString() } : v; };
+  // not `instanceof Date`: Logic.gs runs in its own vm realm, and a Date it made (shiftCells
+  // floors the seconds off, so every time cell is one) fails that test and would be written out
+  // as a plain string — which the spreadsheet then cannot calculate with
+  const replacer = function (k, v) {
+    return Object.prototype.toString.call(this[k]) === '[object Date]' ? { $t: this[k].toISOString() } : v;
+  };
   fs.writeFileSync(path.join(__dirname, 'model_sample.json'), JSON.stringify({ model, expected }, replacer, 1));
 });
 

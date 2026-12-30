@@ -47,8 +47,8 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
 - Do not change the API (`docs/API.md`) without updating both sides and the tests.
 
 ## Commands
-- Backend logic tests: `node --test backend/test/*.test.js`  (35 tests, all must pass)
-- App unit tests: `node --test tests/*.test.js`  (89 tests)
+- Backend logic tests: `node --test backend/test/*.test.js`  (41 tests, all must pass)
+- App unit tests: `node --test tests/*.test.js`  (94 tests)
 - Report formula check (optional, needs LibreOffice recalc script): `RECALC_PY=/path/recalc.py python3 backend/test/validate_report_xlsx.py`
 - App end-to-end tests: `npx playwright test` (Chromium, one worker) against the fake Apps Script in
   `tests/e2e/fake-apps-script.js`, which mimics Apps Script's 302 redirect + CORS header and runs the real
@@ -74,6 +74,10 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
   trigger **no `e.oldValue` / `e.value` for a date cell**, so the Time log now has a last column
   **Tablet time** (written by `doPost`, never edited) and that is what *Original value* reads;
   see `docs/DECISIONS.md` "The emulator run".
-- **Next:** Isanka repastes `Logic.gs` + `Code.gs`, deploys a new version, runs
+- M5b-3: the report calculates on **whole minutes** — every tap time is floored to the minute in
+  `SM.floorMinute` (one place: `shiftCells`), so the owner can check the hours by hand from the
+  times the report prints. The TEST report said 0.57 h for the week of 28 Dec; the printed times say
+  0.61. The tablet uses the same rule. See `docs/DECISIONS.md` "Whole minutes".
+- **Next:** Isanka repastes `Logic.gs` + `Report.gs` + `Code.gs`, deploys a new version, runs
   **ShiftMate › Set up / repair** (it adds the Tablet time column), re-drops `app/` on Netlify, then repeats
   `docs/DEPLOY.md` §3a/§3c and §4.8. The Netlify "Powered by Netlify" badge is still to be decided (§3c).
