@@ -38,12 +38,14 @@ var SMUi = (function () {
     digits: '',
     busy: false,          // a tap is being recorded: ignore everything else
     locked: false,
+    lastError: null,      // the server's own sentence, when it knows something the keypad cannot
   };
 
   // the last data read from IndexedDB
   var data = { shopName: '', employees: [], events: [], allEvents: [], serverOpenShifts: null,
                pending: 0, oldest: null, lastSyncAt: null, sync: {}, persisted: false,
-               device: '', locks: {}, offlineReady: false };
+               device: '', deviceKind: 'shop_tablet', conn: null, policy: null,
+               locks: {}, offlineReady: false };
 
   var timers = { idle: null, confirm: null, lock: null };
 
@@ -79,6 +81,9 @@ var SMUi = (function () {
     view.pinLength = 4;
     view.digits = '';
     view.busy = false;
+    view.lastError = null;
+    // leaving the manager area forgets the typed PIN and the admin's key: the next write asks again
+    if (typeof SMAuth !== 'undefined') { SMAuth.close('left manager area'); SMAuth.clearAdminKey(); }
     clearTimeout(timers.lock);
     renderHome();
     show('home');
@@ -92,7 +97,11 @@ var SMUi = (function () {
                         SMDb.getLocks(), SMDb.getPersisted(), SMDb.getConn()])
       .then(function (r) {
         var boot = r[0] || {}, outbox = r[1], sync = r[2], locks = r[3];
+        data.conn = r[5] || null;
         data.device = (r[5] && r[5].device) || '';
+        data.deviceKind = (r[5] && r[5].deviceKind) || 'shop_tablet';
+        // which pinHash rule the cached staff list was built with (docs/M6-PLAN.md §2.4a)
+        data.policy = boot.policy || null;
         data.shopName = boot.shopName || '';
         data.employees = boot.employees || [];
         // allEvents keeps earlier days for the manager's "never clocked out" notice;
@@ -210,9 +219,13 @@ var SMUi = (function () {
 
   // ------------------------------------------------------------------ PIN
   /**
-   * One keypad, three jobs: a staff 4-digit PIN, a manager's own 4-digit PIN, and the
-   * owner's 8-digit pairing key. All three go through the same 3-strikes lockout, which
-   * is stored per lock key — the pairing key has no employee, so it uses LOCK_PAIRING.
+   * One keypad, three jobs: a staff 4-digit PIN, a manager's own 6-digit PIN (4 while a PIN left
+   * over from before M6 is still accepted), and the ShiftMate admin's 8-digit pairing key. All
+   * three go through the same 3-strikes lockout, which is stored per lock key — the pairing key
+   * has no employee, so it uses LOCK_PAIRING.
+   *
+   * The length comes from bootstrap, per employee (`pinLength`), so the keypad submits on the
+   * right digit for whoever is standing there.
    */
   function openPin(empId, mode) {
     view.mode = mode || 'staff';
@@ -223,10 +236,11 @@ var SMUi = (function () {
       view.lockKey = LOCK_PAIRING;
       view.pinLength = 8;
       $('pin-avatar').innerHTML = LOCK_ICON;
-      text('pin-greeting', 'Owner access');
+      text('pin-greeting', 'ShiftMate admin');
       text('pin-sub', 'Enter the 8-digit pairing key.');
-      $('pin-help').innerHTML = 'The pairing key is in the Google Sheet, under ' +
-        '<strong>ShiftMate &rsaquo; Show tablet connection details</strong>.' +
+      $('pin-help').innerHTML = 'The pairing key is in the ShiftMate Google Sheet, under ' +
+        '<strong>ShiftMate &rsaquo; Show tablet connection details</strong>. It is not kept on ' +
+        'this tablet, so it is asked for each time.' +
         '<br>3 wrong tries locks this for 1 minute.';
       text('pin-back-label', 'Go back');
     } else {
@@ -234,12 +248,12 @@ var SMUi = (function () {
       if (!emp) return;
       view.empId = empId;
       view.lockKey = empId;
-      view.pinLength = 4;
+      view.pinLength = SMState.pinLengthOf(emp, data.policy);
       $('pin-avatar').textContent = SMState.initials(emp.name);
       text('pin-greeting', 'Kia ora, ' + SMState.firstName(emp.name));
-      text('pin-sub', view.mode === 'manager'
-        ? 'Enter your 4-digit PIN to open the manager screen.'
-        : 'Enter your 4-digit PIN to record your time.');
+      text('pin-sub', (view.mode === 'manager'
+        ? 'Enter your ' + view.pinLength + '-digit PIN to open the manager screen.'
+        : 'Enter your ' + view.pinLength + '-digit PIN to record your time.'));
       $('pin-help').innerHTML = 'Forgot your PIN? Ask your manager to reset it.' +
         '<br>3 wrong tries locks sign-in for 1 minute.';
       text('pin-back-label', view.mode === 'manager' ? 'Go back' : 'Not you? Go back');
@@ -301,23 +315,42 @@ var SMUi = (function () {
     if (view.digits.length === view.pinLength) submitPin();   // auto-submit on the last digit
   }
 
-  /** Is what was typed right? The pairing key is checked against the stored key itself. */
+  /**
+   * Is what was typed right?
+   *
+   * A staff or manager PIN is checked here, against the cached pinHash, so the keypad still works
+   * with no Wi-Fi — which is the whole point of the tablet. The pairing key is checked by the
+   * SERVER (docs/M6-PLAN.md "Change A"): it is not stored here any more, so there is nothing to
+   * compare it with. That makes the ShiftMate admin door online-only, which is no loss — everything
+   * behind it needs the network anyway — while a manager's own PIN still opens the panel offline.
+   */
   function checkDigits(digits) {
-    return SMDb.getConn().then(function (conn) {
-      if (view.mode === 'pairing') {
-        return !!conn && SMPin.sameHash(digits, conn.key);
-      }
-      var emp = employee(view.empId);
-      if (!emp) return false;
-      if (view.mode === 'manager' && !emp.manager) return false;
-      return SMPin.verify(SMPin.browserSha256Hex, conn ? conn.key : '', view.empId, digits, emp.pinHash);
-    });
+    if (view.mode === 'pairing') {
+      return SMSync.adminSignIn(digits).then(function (result) {
+        // a plainly wrong key keeps the keypad's own wording ("didn't match"); anything else —
+        // no Wi-Fi, a frozen counter, a revoked tablet — is the server's sentence, which says
+        // something the keypad cannot work out for itself
+        view.lastError = (!result.ok && result.code !== 'BAD_KEY') ? result.error : null;
+        return !!result.ok;
+      });
+    }
+    var emp = employee(view.empId);
+    if (!emp) return Promise.resolve(false);
+    if (view.mode === 'manager' && !emp.manager) return Promise.resolve(false);
+    return SMPin.verifyWith(SMPin.browserSha256Hex, data.policy, data.conn, emp, digits)
+      .then(function (ok) {
+        // hold the PIN for five minutes so the manager screens can authorise writes with it;
+        // the server still checks it on every single request
+        if (ok && view.mode === 'manager') SMAuth.openWindow(emp.id, digits, Date.now());
+        return ok;
+      });
   }
 
   function submitPin() {
     if (view.locked || view.busy || view.digits.length !== view.pinLength) return;
     var mode = view.mode, empId = view.empId, lockKey = view.lockKey, digits = view.digits;
     var wrongWords = mode === 'pairing' ? 'That pairing key didn’t match' : "That PIN didn't match";
+    view.lastError = null;
     view.busy = true;
     $('keypad').toggleAttribute('inert', true);
 
@@ -338,7 +371,7 @@ var SMUi = (function () {
       }
       $('keypad').toggleAttribute('inert', false);
       if (attempt.locked) refreshLock();
-      else { setError(wrongWords); renderDots(); }
+      else { setError(view.lastError || wrongWords); renderDots(); }
     });
   }
 

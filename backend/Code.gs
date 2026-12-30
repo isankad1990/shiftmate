@@ -1,24 +1,42 @@
 /**
  * ShiftMate Stage 1 — Google Apps Script backend (bound to the client's Google Sheet).
  *
+ * Roles (docs/M6-PLAN.md): staff tap a 4-digit PIN and clock in and out; managers (the shop owner
+ * and their managers) use a 6-digit PIN; the ShiftMate admin is Isanka, who has this Sheet and the
+ * admin screen on the shop tablet. "Owner" in older notes means the ShiftMate admin.
+ *
  * Tabs (created by ShiftMate › Set up sheets):
- *   Employees      the owner adds staff here: ID, name, 4-digit PIN, active, manager
+ *   Employees      staff are added here: ID, name, PIN (4 digits staff / 6 managers), active, manager
  *   Time log       one row per tap from the tablet; managers fix or add times here. The last
  *                  column, Tablet time, is what the tablet recorded and is never edited —
  *                  it is the "Original value" when a manager corrects a time (see onEditInstalled)
  *   Settings       shop name, report email(s), Drive folder, offline alert
  *   Reports        ledger of reports sent (so each week is sent exactly once)
  *   Audit          every manager edit to the Time log
- *   Tablet status  last heartbeat from each tablet
+ *   Tablet status  last heartbeat from each device
+ *   Devices        a rendered VIEW of the device registry (the script property is the truth)
  *
  * Web app (Deploy › Web app, Execute as: Me, Who has access: Anyone):
+ *   POST {op, token, auth{empId,pin}, key, requestId, payload}   every operation, including reads
+ *        op: health | bootstrap | events | connectTablet | claimTablet | adminSignIn | managerSignIn
+ *   LEGACY, for an rc3 tablet that has not upgraded yet (turned off with LEGACY_KEY_POSTS):
  *   GET  ?key=…                health check: {ok:true} (also what Set web app link… calls)
- *   GET  ?key=…&op=bootstrap   employees (PINs hashed), shop name, today's taps, open shifts
+ *   GET  ?key=…&op=bootstrap   employees (PINs hashed with the pairing key), today's taps
  *   POST {key, device, events[], status{}}   store taps (deduplicated) + heartbeat
  *
- * Script Properties: PAIRING_KEY (the owner's 8-digit master code) and WEB_APP_URL (the deployed
- * web app link, pasted in by the owner and health-checked — see showConnection for why it is not
- * read back from Apps Script). FIRST_WEEK stops reports for weeks before ShiftMate was installed.
+ * Script Properties:
+ *   PAIRING_KEY           the ShiftMate admin's 8-digit key. NEVER stored on a device: a tablet
+ *                         types it once to get a token, and the admin screen asks again each time.
+ *   PIN_SALT              per-shop salt for pinHash. NOT a secret (it is sent in bootstrap); it is
+ *                         what makes every cached hash worthless when the pairing key is rotated.
+ *   DEVICE_PEPPER         peppers the stored token hashes. A real secret; never leaves the Sheet.
+ *   DEVICES               the device registry (JSON). One active shop tablet; several managers.
+ *   PIN_LOCKS, REQ_SEEN, RATE   the 3-strike lockouts, seen requestIds, rate-limit counters.
+ *   MANAGER_DEVICE_LIMIT  how many manager devices this shop may have (default 5).
+ *   LEGACY_KEY_POSTS      'on' until the shop tablet has upgraded and claimed its registration.
+ *   WEB_APP_URL           the deployed web app link, pasted in and health-checked (see
+ *                         showConnection for why it is not read back from Apps Script).
+ *   FIRST_WEEK            stops reports for weeks before ShiftMate was installed.
  *
  * Timer (installed by setup): tick() every 15 min sends the weekly report after Sunday 10 pm,
  * an updated report the next morning if data changed, and offline alerts.
@@ -28,7 +46,16 @@ var SEND_HOUR = 22;          // Sunday 10 pm
 var UPDATE_HOUR = 7;         // updated report: next morning from 7 am
 var ALERT_HOURS = [7, 19];   // only send tablet-offline alerts between 7 am and 7 pm
 var OPEN_SHIFT_DAYS = 14;    // bootstrap: how far back to look for shifts with no Out
-var T = { emp: 'Employees', log: 'Time log', set: 'Settings', rep: 'Reports', aud: 'Audit', tab: 'Tablet status' };
+var T = { emp: 'Employees', log: 'Time log', set: 'Settings', rep: 'Reports', aud: 'Audit',
+          tab: 'Tablet status', dev: 'Devices' };
+// Tablet status: 'Device type' and 'Device id' are APPENDED (M6-0). Every earlier column keeps its
+// position, for the same reason Tablet time went on the end of the Time log.
+var TAB_HEAD = ['Device', 'Last seen', 'Waiting to send', 'Oldest waiting', 'Storage protected',
+                'App version', 'Alerted for', 'Device type', 'Device id'];
+var DEV_HEAD = ['Device id', 'Type', 'Name', 'For (employee)', 'Connected', 'Last seen',
+                'App version', 'Status', 'Pre-token'];
+var DEVICES_NOTE = 'A view of the device registry, rewritten by ShiftMate. Editing this tab ' +
+  'changes nothing — use ShiftMate › Devices › Remove a device… to revoke one.';
 // 'Tablet time' is the LAST column on purpose: it was added in M5b and the columns before it
 // must not move (the owner's Sheet, the report and every doc name them by position).
 var LOG_HEAD = ['event_id', 'Employee ID', 'Employee', 'Action', 'Time', 'Received', 'Device',
@@ -47,10 +74,16 @@ var WEB_APP_HOWTO = 'Deploy › Manage deployments › copy the Web app URL (it 
 
 // ====================================================================== setup & menu
 function onOpen() {
-  SpreadsheetApp.getUi().createMenu('ShiftMate')
+  var ui = SpreadsheetApp.getUi();
+  ui.createMenu('ShiftMate')
     .addItem('Set up / repair sheets and timers', 'setup')
     .addItem('Set web app link…', 'setWebAppUrl')
     .addItem('Show tablet connection details', 'showConnection')
+    .addSeparator()
+    .addSubMenu(ui.createMenu('Devices')
+      .addItem('Show devices', 'showDevices')
+      .addItem('Remove a device…', 'removeDevice')
+      .addItem('Set manager device limit…', 'setDeviceLimit'))
     .addSeparator()
     .addItem('Change pairing key…', 'changePairingKey')
     .addSeparator()
@@ -75,7 +108,7 @@ function setup() {
     sh.setFrozenRows(1);
     return sh;
   };
-  var emp = mk(T.emp, ['Employee ID', 'Name', 'PIN (4 digits)', 'Active', 'Manager']);
+  var emp = mk(T.emp, ['Employee ID', 'Name', 'PIN (4 digits, managers 6)', 'Active', 'Manager']);
   emp.getRange('C:C').setNumberFormat('@');                       // keep leading zeros in PINs
   if (emp.getLastRow() === 1) {
     emp.appendRow(['E001', 'Example Person (replace me)', '1234', true, true]);
@@ -108,7 +141,10 @@ function setup() {
 
   mk(T.rep, ['Week (Mon)', 'Version', 'Status', 'At', 'Sent to', 'Drive file', 'Error']);
   mk(T.aud, ['Changed at', 'event_id', 'Employee ID', 'Field', 'Old value', 'New value', 'Changed by']);
-  mk(T.tab, ['Device', 'Last seen', 'Waiting to send', 'Oldest waiting', 'Storage protected', 'App version', 'Alerted for']);
+  mk(T.tab, TAB_HEAD);
+  var dev = mk(T.dev, DEV_HEAD);
+  dev.getRange(1, 1).setNote(DEVICES_NOTE);
+  dev.setColumnWidths(1, DEV_HEAD.length, 150);
   ['Sheet1'].forEach(function (n) { var s = ss.getSheetByName(n); if (s && ss.getSheets().length > 1 && s.getLastRow() === 0) ss.deleteSheet(s); });
 
   var props = PropertiesService.getScriptProperties();
@@ -119,6 +155,17 @@ function setup() {
   if (!props.getProperty('PAIRING_KEY')) {
     props.setProperty('PAIRING_KEY', SM.newPairingKey(Math.random));
   }
+  // M6-0. PIN_SALT replaces the pairing key as the pinHash salt, so no device has to store the
+  // key (docs/M6-PLAN.md "Change A"). DEVICE_PEPPER is a real secret and never leaves this Sheet.
+  if (!props.getProperty('PIN_SALT')) {
+    props.setProperty('PIN_SALT', SM.newPinSalt(Utilities.getUuid, sha256Bytes_));
+  }
+  if (!props.getProperty('DEVICE_PEPPER')) {
+    props.setProperty('DEVICE_PEPPER', SM.hexDigest(sha256Bytes_, Utilities.getUuid() + '|' + Utilities.getUuid()));
+  }
+  if (!props.getProperty('MANAGER_DEVICE_LIMIT')) props.setProperty('MANAGER_DEVICE_LIMIT', '5');
+  if (!props.getProperty('LEGACY_KEY_POSTS')) props.setProperty('LEGACY_KEY_POSTS', 'on');
+  renderDevicesTab_();
   // timers: remove ours, then add them once
   ScriptApp.getProjectTriggers().forEach(function (t) {
     if (['tick', 'onEditInstalled'].indexOf(t.getHandlerFunction()) >= 0) ScriptApp.deleteTrigger(t);
@@ -134,7 +181,8 @@ function setup() {
       '2. Copy the Web app URL from that dialog, then ShiftMate › Set web app link…\n' +
       '3. ShiftMate › Show tablet connection details — those two values go into the tablet.');
   } catch (e) { /* run from the editor */ }
-  Logger.log('Pairing key: ' + props.getProperty('PAIRING_KEY'));
+  // The pairing key is NOT logged. It is the one secret in the system and an execution log is
+  // readable long afterwards (docs/M6-PLAN.md §2.8). Read it from Show tablet connection details.
 }
 
 /**
@@ -155,7 +203,9 @@ function showConnection() {
   }
   ui.alert('Tablet connection\n\nWeb app link:\n' + url +
     '\n\nPairing key: ' + props.getProperty('PAIRING_KEY') +
-    '\n\nType both into the tablet (Connect this tablet). Never email the key, paste it into a chat, or leave it in a screenshot.');
+    '\n\nType both into the tablet (Connect this tablet). The tablet uses the key once to connect ' +
+    'and does not keep it, so you will be asked for it again whenever the ShiftMate admin screen is ' +
+    'opened.\n\nNever email the key, paste it into a chat, or leave it in a screenshot.');
 }
 
 /**
@@ -219,25 +269,140 @@ function checkWebAppUrl_(url, key) {
 }
 
 /**
- * Make a new pairing key. Every tablet stops syncing until it is reconnected, so this asks
- * first; nothing on a tablet is lost in the meantime (taps wait in its outbox).
+ * Make a new pairing key, and a new PIN_SALT with it.
+ *
+ * Rotating both in one action is what makes the stolen-tablet runbook short: the key stops working
+ * at once, and because PIN_SALT changes, every pinHash a device has cached is worthless too — a
+ * thief who copied the staff list off a stolen tablet has nothing left to test PINs against. Every
+ * device must reconnect and take a fresh staff list, which is what rotating the key already meant.
  */
 function changePairingKey() {
   var ui = SpreadsheetApp.getUi();
   var answer = ui.alert('Change the pairing key?',
-    'A new 8-digit key is made now and the old one stops working at once.\n\n' +
-    'Every tablet must then be reconnected: Manager › Change connection, then type the new key. ' +
-    'Until that is done a tablet keeps recording taps — they wait in its outbox and are sent once it is ' +
+    'A new 8-digit key is made now and the old one stops working at once. The PIN salt is changed ' +
+    'at the same time, so every PIN hash saved on a device becomes useless — which is the point if a ' +
+    'tablet has been lost or stolen.\n\n' +
+    'Every device must then be connected again, and will take a fresh staff list. Until that is done ' +
+    'the shop tablet keeps recording taps — they wait in its outbox and are sent once it is ' +
     'reconnected — but nothing reaches this Sheet and the Tablet status tab reports it offline.\n\n' +
-    'Do this if the key has been seen by anyone who should not have it.',
+    'Do this if the key has been seen by anyone who should not have it, or if a device is missing.',
     ui.ButtonSet.YES_NO);
   if (answer !== ui.Button.YES) return;
   var key = SM.newPairingKey(Math.random);
-  PropertiesService.getScriptProperties().setProperty('PAIRING_KEY', key);
+  setProp_('PAIRING_KEY', key);
+  setProp_('PIN_SALT', SM.newPinSalt(Utilities.getUuid, sha256Bytes_));
   ui.alert('New pairing key\n\n' + key +
-    '\n\nGo to each tablet now: Manager › Change connection, then type this key. ' +
+    '\n\nGo to each device now and connect it again with this key. ' +
     'Do not email it, paste it into a chat, or leave it in a screenshot.\n\n' +
-    '(ShiftMate › Show tablet connection details shows it again if you need it.)');
+    'The PIN salt was changed too, so every device will take a fresh staff list.\n\n' +
+    '(ShiftMate › Show tablet connection details shows the key again if you need it.)');
+}
+
+// ====================================================================== devices
+/** Rewrite the Devices tab from the registry. A view: the script property is the truth. */
+function renderDevicesTab_() {
+  var sh = sheet_(T.dev);
+  if (!sh) return;
+  var rows = SM.renderDevices(devices_(), new Date());
+  if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, DEV_HEAD.length).clearContent();
+  if (rows.length) sh.getRange(2, 1, rows.length, DEV_HEAD.length).setValues(rows);
+  sh.getRange(2, 5, Math.max(rows.length, 1), 2).setNumberFormat(TIME_FMT);
+}
+
+function showDevices() {
+  renderDevicesTab_();
+  var list = devices_();
+  var tablets = SM.activeDevices(list, 'shop_tablet');
+  var managers = SM.activeDevices(list, 'manager');
+  SpreadsheetApp.getUi().alert('Devices\n\n' +
+    'Shop tablet: ' + (tablets.length ? tablets[0].name + (tablets[0].legacy ? ' (old app, no token yet)' : '') : 'none connected') + '\n' +
+    'Manager devices: ' + managers.length + ' of ' + managerDeviceLimit_() + '\n\n' +
+    'The Devices tab now shows them all. It is a view — to remove one, use ' +
+    'ShiftMate › Devices › Remove a device…');
+}
+
+/**
+ * Revoke one device. Its next request answers REVOKED, so the app can say so plainly instead of
+ * looking broken. Removing a manager device never touches the shop tablet.
+ */
+function removeDevice() {
+  var ui = SpreadsheetApp.getUi();
+  renderDevicesTab_();
+  var res = ui.prompt('Remove a device',
+    'Type the Device id to remove (the first column of the Devices tab, e.g. D2).\n\n' +
+    'That device stops working at once. If it is the shop tablet, anything still waiting on it is ' +
+    'only sent if it is connected again.', ui.ButtonSet.OK_CANCEL);
+  if (res.getSelectedButton() !== ui.Button.OK) return;
+  var id = String(res.getResponseText() || '').trim().toUpperCase();
+  var list = devices_(), found = null;
+  list.forEach(function (d) { if (String(d.id).toUpperCase() === id) found = d; });
+  if (!found) {
+    ui.alert('No device has the id "' + id + '". Nothing was removed.');
+    return;
+  }
+  if (found.revokedAt) {
+    ui.alert(found.id + ' (' + found.name + ') was already removed.');
+    return;
+  }
+  found.revokedAt = new Date().toISOString();
+  saveDevice_(found);
+  renderDevicesTab_();
+  ui.alert('Removed ' + found.id + ' — ' + found.name + '.\n\n' +
+    (found.kind === 'shop_tablet'
+      ? 'This shop now has no shop tablet. Connect one with the pairing key.'
+      : 'The shop tablet and the other manager devices are unaffected.'));
+}
+
+/** How many manager devices this shop may have. A licensing setting: the Sheet only. */
+function setDeviceLimit() {
+  var ui = SpreadsheetApp.getUi();
+  var inUse = SM.activeDevices(devices_(), 'manager').length;
+  var res = ui.prompt('Manager device limit',
+    'How many manager devices may this shop have?\n\nNow: ' + managerDeviceLimit_() +
+    ' (in use: ' + inUse + ')\n\nThe shop tablet is not counted — there is always exactly one of those.',
+    ui.ButtonSet.OK_CANCEL);
+  if (res.getSelectedButton() !== ui.Button.OK) return;
+  var n = Number(String(res.getResponseText() || '').trim());
+  if (!isFinite(n) || n < 1 || n !== Math.floor(n)) {
+    ui.alert('That is not a whole number of devices. Nothing was changed.');
+    return;
+  }
+  setProp_('MANAGER_DEVICE_LIMIT', n);
+  ui.alert('Manager device limit is now ' + n + '.' +
+    (n < inUse ? '\n\nThis shop already has ' + inUse + ' connected. None is cut off — but no more can be added until some are removed.' : ''));
+}
+
+// ====================================================================== script properties
+function props_() { return PropertiesService.getScriptProperties(); }
+function prop_(k) { return props_().getProperty(k); }
+function setProp_(k, v) { props_().setProperty(k, String(v)); }
+
+/** A JSON script property, with its default when it is missing or unreadable. */
+function jsonProp_(k, dflt) {
+  var raw = prop_(k);
+  if (!raw) return dflt;
+  try { return JSON.parse(raw); } catch (err) { return dflt; }
+}
+function setJsonProp_(k, v) { setProp_(k, JSON.stringify(v)); }
+
+function devices_() { return jsonProp_('DEVICES', []); }
+function setDevices_(list) { setJsonProp_('DEVICES', list || []); }
+function pinSalt_() { return prop_('PIN_SALT') || ''; }
+function pepper_() { return prop_('DEVICE_PEPPER') || ''; }
+function strictManagerPins_() { return prop_('MANAGER_PIN_STRICT') === 'true'; }
+function managerDeviceLimit_() { return Number(prop_('MANAGER_DEVICE_LIMIT')) || 5; }
+function legacyPostsOn_() { return (prop_('LEGACY_KEY_POSTS') || 'on') !== 'off'; }
+
+/** Save a device row by id, replacing it in place. */
+function saveDevice_(dev) {
+  var list = devices_();
+  var found = false;
+  for (var i = 0; i < list.length; i++) {
+    if (list[i].id === dev.id) { list[i] = dev; found = true; }
+  }
+  if (!found) list.push(dev);
+  setDevices_(list);
+  return dev;
 }
 
 // ====================================================================== helpers
@@ -255,7 +420,37 @@ function firstEmptyRow_(sh) {
   return 1;
 }
 function json_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
-function keyOk_(k) { return !!k && k === PropertiesService.getScriptProperties().getProperty('PAIRING_KEY'); }
+function keyOk_(k) { return !!k && k === prop_('PAIRING_KEY'); }
+
+/** One plain sentence per error code — the app may show these as they stand. */
+var MESSAGES = {
+  BAD_OP: 'This ShiftMate Sheet does not know that operation. It may need a new version deployed.',
+  BAD_TOKEN: 'This device is not connected to ShiftMate. Connect it again.',
+  REVOKED: 'ShiftMate removed this device. Ask ShiftMate to connect it again.',
+  WRONG_DEVICE_KIND: 'This device cannot do that.',
+  BAD_KEY: 'That pairing key was not accepted.',
+  BAD_PIN: 'That PIN didn’t match.',
+  PIN_LOCKED: 'Sign-in locked for 1 minute.',
+  PIN_LENGTH: 'That PIN is the wrong length.',
+  NOT_MANAGER: 'That person is not a manager.',
+  NOT_FOUND: 'ShiftMate could not find that person.',
+  SHOP_TABLET_EXISTS: 'This shop already has a shop tablet.',
+  DEVICE_LIMIT: 'This shop has as many manager devices as its licence allows.',
+  FROZEN: 'Too many wrong tries. Try again later.',
+  BAD_REQUEST_ID: 'That request was missing its requestId.',
+  LEGACY_OFF: 'This tablet is running an old version of the app and can no longer connect.',
+};
+
+function fail_(op, code, extra) {
+  var out = { ok: false, op: op || null, error: code, message: MESSAGES[code] || code };
+  Object.keys(extra || {}).forEach(function (k) { out[k] = extra[k]; });
+  return json_(out);
+}
+
+function done_(op, data, requestId) {
+  return json_({ ok: true, op: op || null, serverTime: new Date().toISOString(),
+                 requestId: requestId || null, data: data || {} });
+}
 
 function settings_() {
   var rows = sheet_(T.set).getDataRange().getValues();
@@ -274,10 +469,22 @@ function employees_() {
     .filter(function (r) { return String(r[0]).trim(); })
     .map(function (r) {
       var pin = String(r[2]).trim();
-      if (/^\d{1,3}$/.test(pin)) pin = ('000' + pin).slice(-4);   // a PIN typed as a number lost its leading zeros
+      // A PIN typed as a number lost its leading zeros. Column C is formatted as text by
+      // Set up / repair, so this only bites on a hand-typed sheet: 1-3 digits is a 4-digit PIN,
+      // and 5 digits on a manager is a 6-digit one. A 6-digit manager PIN typed as a number with
+      // two leading zeros is genuinely ambiguous with a 4-digit one and is left alone.
+      if (/^\d{1,3}$/.test(pin)) pin = ('000' + pin).slice(-4);
+      else if (/^\d{5}$/.test(pin) && r[4] === true) pin = '0' + pin;
       return { id: String(r[0]).trim(), name: String(r[1]).trim(), pin: pin,
                active: r[3] === true, manager: r[4] === true };
     });
+}
+
+/** One employee by id, or null. */
+function employee_(empId) {
+  var found = null;
+  employees_().forEach(function (x) { if (x.id === String(empId || '').trim()) found = x; });
+  return found;
 }
 
 function readLog_() {
@@ -315,73 +522,353 @@ function backfillTabletTime_(log) {
 function sha256Bytes_(s) { return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s, Utilities.Charset.UTF_8); }
 
 // ====================================================================== web app
+/**
+ * LEGACY ONLY (docs/M6-PLAN.md §2.7). An rc3 tablet reads the staff list with
+ * `GET ?key=…&op=bootstrap` and the pairing key in the query string, and salts pinHash with that
+ * key. Both are kept working, unchanged, until the tablet has upgraded — turned off by setting
+ * LEGACY_KEY_POSTS to 'off'. Set web app link… also calls the health check here.
+ *
+ * Everything else is a POST, with every secret in the body and none in a URL.
+ */
 function doGet(e) {
   var p = (e && e.parameter) || {};
   if (!keyOk_(p.key)) return json_({ ok: false, error: 'bad key' });
   configure_();
-  var key = PropertiesService.getScriptProperties().getProperty('PAIRING_KEY');
   if (p.op === 'bootstrap') {
-    var today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
-    var log = readLog_();
-    var todays = log.filter(function (ev) { return ev.time && Utilities.formatDate(ev.time, TZ, 'yyyy-MM-dd') === today; })
-      .map(function (ev) { return { event_id: ev.event_id, emp_id: ev.emp_id, action: ev.action, time: ev.time.toISOString() }; });
-    return json_({
-      ok: true, serverTime: new Date().toISOString(), shopName: settings_().shopName,
-      employees: employees_().filter(function (x) { return x.active && /^\d{4}$/.test(x.pin); }).map(function (x) {
-        return { id: x.id, name: x.name, manager: x.manager, pinHash: SM.pinHash(sha256Bytes_, key, x.id, x.pin) };
-      }),
-      today: todays,
-      // anyone who forgot to clock out on an earlier day: the tablet cannot work this out
-      // for itself (it only ever caches today), and a time a manager fixes in the Sheet
-      // closes the shift and takes it off this list
-      openShifts: SM.openShiftsBefore(log, today, OPEN_SHIFT_DAYS),
-    });
+    if (!legacyPostsOn_()) return json_({ ok: false, error: 'bad key' });
+    return json_(bootstrapData_(prop_('PAIRING_KEY'), SM.ALGO_LEGACY, { legacy: true }));
   }
   return json_({ ok: true, serverTime: new Date().toISOString() });
 }
 
+/**
+ * The staff list and today's taps.
+ *
+ * `salt` is what pinHash is salted with and `algo` says which it was: the pairing key for an rc3
+ * tablet ('sha256-v1'), PIN_SALT for everything since M6-0 ('sha256-salt-v2'). The app reads
+ * policy.pinAlgo and picks the matching verifier, so the two can coexist with no flag day.
+ */
+function bootstrapData_(salt, algo, opts) {
+  var options = opts || {};
+  var today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
+  var log = readLog_();
+  var strict = strictManagerPins_();
+  var todays = log.filter(function (ev) { return ev.time && Utilities.formatDate(ev.time, TZ, 'yyyy-MM-dd') === today; })
+    .map(function (ev) { return { event_id: ev.event_id, emp_id: ev.emp_id, action: ev.action, time: ev.time.toISOString() }; });
+  var out = {
+    ok: true, serverTime: new Date().toISOString(), shopName: settings_().shopName,
+    employees: employees_().filter(function (x) { return x.active && SM.pinUsable(x, strict); }).map(function (x) {
+      var shape = SM.pinShape(x, strict);
+      return { id: x.id, name: x.name, manager: x.manager,
+               pinLength: shape.length, pinNeedsUpgrade: shape.needsUpgrade,
+               pinHash: SM.pinHashFor(algo, sha256Bytes_, salt, x.id, x.pin) };
+    }),
+    today: todays,
+    // anyone who forgot to clock out on an earlier day: the tablet cannot work this out
+    // for itself (it only ever caches today), and a time a manager fixes in the Sheet
+    // closes the shift and takes it off this list
+    openShifts: SM.openShiftsBefore(log, today, OPEN_SHIFT_DAYS),
+    policy: {
+      pinAlgo: algo,
+      staffPinLength: SM.STAFF_PIN_LEN,
+      managerPinLength: SM.MANAGER_PIN_LEN,
+      managerPinStrict: strict,
+      managerDeviceLimit: managerDeviceLimit_(),
+    },
+  };
+  // PIN_SALT is not a secret — it is sent to every device — but there is no reason to hand it to
+  // an rc3 tablet that cannot use it, so it rides with the algorithm that needs it.
+  if (algo === SM.ALGO_SALT) out.policy.pinSalt = salt;
+  if (options.device) {
+    out.device = { id: options.device.id, kind: options.device.kind, name: options.device.name || '' };
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------- the POST router
+/**
+ * Every operation arrives here as a plain string body (no preflight — CLAUDE.md rule 3).
+ *
+ * A POST with no `op` is an rc3 tablet sending taps with the pairing key, and is answered in the
+ * old shape with the old error strings ('bad key' / 'bad json'), which is what that version of
+ * friendlyError() understands.
+ */
 function doPost(e) {
   var body;
   try { body = JSON.parse(e.postData.contents); } catch (err) { return json_({ ok: false, error: 'bad json' }); }
-  if (!keyOk_(body.key)) return json_({ ok: false, error: 'bad key' });
+  if (!body || !body.op) return legacyPost_(body || {});
+  return route_(body);
+}
+
+function route_(body) {
+  var op = String(body.op);
+  var spec = SM.opSpec(op);
+  if (!spec) return fail_(op, 'BAD_OP');
+  configure_();
+
+  var device = body.token ? SM.findDevice(devices_(), SM.hashToken(sha256Bytes_, pepper_(), body.token)) : null;
+
+  // The pairing key has its own counter: guessing at it on a shop counter freezes for 15 minutes
+  // and emails the ShiftMate admin. Checked before anything is read from the Sheet.
+  var keyOk = false;
+  if (spec.key) {
+    var frozen = SM.rateCheck(jsonProp_('RATE', {}), 'pairing', Date.now());
+    if (frozen.frozen) return fail_(op, 'FROZEN', { until: new Date(frozen.until).toISOString() });
+    keyOk = keyOk_(body.key);
+    noteKeyAttempt_(keyOk);
+  }
+
+  var auth = body.auth || {};
+  var hasAuth = !!(auth.empId && auth.pin);
+  var allowed = SM.authorise(spec, { hasToken: !!body.token, device: device, keyOk: keyOk,
+                                     hasKey: !!body.key, hasAuth: hasAuth, requestId: body.requestId });
+  if (!allowed.ok) return fail_(op, allowed.error);
+
+  if (spec.auth) {
+    var checked = checkPin_(auth.empId, auth.pin);
+    if (!checked.ok) return fail_(op, checked.error, checked.extra);
+  }
+
+  // Idempotency: the same requestId twice returns the first answer instead of doing the work again.
+  if (spec.requestId) {
+    var seen = SM.findRequest(jsonProp_('REQ_SEEN', {}), body.requestId);
+    if (seen) return json_(seen);
+  }
+
+  if (op === 'health') return done_(op, { shopName: settings_().shopName });
+  if (op === 'bootstrap') {
+    touchDevice_(device, body.status || {});
+    return json_(bootstrapData_(pinSalt_(), SM.ALGO_SALT, { device: device }));
+  }
+  if (op === 'events') return opEvents_(body, device);
+  if (op === 'adminSignIn') return done_(op, { admin: true });
+  if (op === 'managerSignIn') return opManagerSignIn_(auth);
+  if (op === 'connectTablet' || op === 'claimTablet') return opConnect_(op, body);
+  return fail_(op, 'BAD_OP');
+}
+
+/** Wrong pairing keys feed the rate counter; a right one clears it. */
+function noteKeyAttempt_(ok) {
+  var state = jsonProp_('RATE', {});
+  if (ok) {
+    setJsonProp_('RATE', SM.rateClear(state, 'pairing'));
+    return;
+  }
+  var next = SM.rateFail(state, 'pairing', Date.now());
+  setJsonProp_('RATE', next.state);
+  if (next.justFroze) alertFrozen_('pairing key', next.until);
+}
+
+function alertFrozen_(what, until) {
+  var s = settings_();
+  if (!s.emails.length) return;
+  MailApp.sendEmail(s.emails.join(','), s.shopName + ' — ShiftMate froze ' + what + ' tries',
+    'Someone tried the wrong ' + what + ' too many times for ' + s.shopName + '.\n\n' +
+    'ShiftMate has stopped accepting tries until ' + Utilities.formatDate(new Date(until), TZ, 'EEE d MMM h:mm a') +
+    '.\n\nIf that was not you or a staff member, change the pairing key: ShiftMate › Change pairing key…\n\n' +
+    '— ShiftMate');
+}
+
+/**
+ * Check a PIN against the Employees sheet, with the same 3-strikes / 1-minute lockout as the
+ * tablet's keypad. This is the check that decides whether a write happens; the tablet's own copy
+ * only decides whether its keypad takes more digits (docs/M6-PLAN.md §2.5).
+ */
+function checkPin_(empId, pin) {
+  var now = Date.now();
+  var locks = SM.pruneLocks(jsonProp_('PIN_LOCKS', {}), now);
+  var id = String(empId || '').trim();
+  if (SM.isLocked(locks, id, now)) {
+    return { ok: false, error: 'PIN_LOCKED', extra: { lockedForMs: SM.lockedMsLeft(locks, id, now) } };
+  }
+  var result = SM.verifyPin(employee_(id), pin, strictManagerPins_());
+  var attempt = SM.registerAttempt(locks, id, now, result.ok);
+  setJsonProp_('PIN_LOCKS', attempt.locks);
+  if (result.ok) return { ok: true, manager: result.manager };
+  if (attempt.locked) return { ok: false, error: 'PIN_LOCKED', extra: { lockedForMs: attempt.lockedMsLeft } };
+  return { ok: false, error: result.error || 'BAD_PIN', extra: { triesLeft: attempt.triesLeft } };
+}
+
+function opManagerSignIn_(auth) {
+  var emp = employee_(String(auth.empId || '').trim());
+  if (!emp) return fail_('managerSignIn', 'NOT_FOUND');
+  if (!emp.manager) return fail_('managerSignIn', 'NOT_MANAGER');
+  var shape = SM.pinShape(emp, strictManagerPins_());
+  return done_('managerSignIn', { empId: emp.id, name: emp.name, manager: true,
+                                  pinLength: shape.length, pinNeedsUpgrade: shape.needsUpgrade });
+}
+
+/**
+ * connectTablet — this shop's ONE shop tablet, in exchange for the pairing key.
+ * claimTablet    — the same, for an rc3 tablet taking over the registration its legacy POSTs
+ *                  created, so our own upgrade cannot trip the one-tablet rule (§2.7).
+ */
+function opConnect_(op, body) {
   var lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
-    var sh = sheet_(T.log);
-    var n = sh.getLastRow() - 1;
-    var have = {};
-    if (n > 0) sh.getRange(2, 1, n, 1).getValues().forEach(function (r) { have[String(r[0])] = true; });
-    var names = {};
-    employees_().forEach(function (x) { names[x.id] = x.name; });
-    var now = new Date();
-    var rows = [], accepted = [];
-    (body.events || []).slice().sort(function (a, b) { return String(a.tablet_time) < String(b.tablet_time) ? -1 : 1; })
-      .forEach(function (ev) {
-        if (!ev || !ev.event_id) return;
-        accepted.push(ev.event_id);                    // already stored also counts as accepted
-        if (have[ev.event_id] || SM.ACTIONS.indexOf(ev.action) < 0) return;
-        have[ev.event_id] = true;
-        var stamp = new Date(ev.tablet_time);
-        // Time (E) is what the report reads and what a manager may correct; Tablet time (L) is
-        // the same moment kept untouched, so a correction still knows what it replaced.
-        rows.push([ev.event_id, ev.emp_id, names[ev.emp_id] || '', ev.action, stamp, now,
-                   String(body.device || ''), '', '', '', '', stamp]);
-      });
-    if (rows.length) sh.getRange(sh.getLastRow() + 1, 1, rows.length, LOG_HEAD.length).setValues(rows);
-    heartbeat_(String(body.device || 'tablet'), body.status || {}, now);
-    return json_({ ok: true, accepted: accepted, inserted: rows.length });
+    var list = devices_();
+    var name = String((body.payload && body.payload.deviceName) || body.device || 'Shop tablet').trim();
+    var legacyRow = null;
+    SM.activeDevices(list, 'shop_tablet').forEach(function (d) { if (d.legacy) legacyRow = d; });
+
+    if (op === 'claimTablet' && legacyRow) {
+      legacyRow.legacy = false;
+      legacyRow.name = name || legacyRow.name;
+      var claimed = issueToken_(legacyRow);
+      saveDevice_(claimed.device);
+      renderDevicesTab_();
+      return remember_(op, body.requestId, { token: claimed.token, deviceId: claimed.device.id,
+                                             deviceKind: 'shop_tablet', claimed: true });
+    }
+
+    var allowed = SM.canRegisterTablet(list);
+    if (!allowed.ok) return fail_(op, allowed.error, { existing: allowed.existing });
+
+    var row = issueToken_({ id: SM.nextDeviceId(list), kind: 'shop_tablet', name: name,
+                            empId: null, createdAt: new Date().toISOString(), lastSeenAt: null,
+                            appVersion: '', revokedAt: null, legacy: false, pending: 0 });
+    saveDevice_(row.device);
+    renderDevicesTab_();
+    return remember_(op, body.requestId, { token: row.token, deviceId: row.device.id,
+                                           deviceKind: 'shop_tablet', claimed: false });
   } finally {
     lock.releaseLock();
   }
 }
 
-function heartbeat_(device, st, now) {
+/**
+ * A new token for a device row. The token is returned once, to the device, and only its peppered
+ * hash is kept — nothing here or in the registry can be turned back into it.
+ */
+function issueToken_(device) {
+  var token = SM.newDeviceToken(Utilities.getUuid, sha256Bytes_, pepper_(),
+                                device.id + '|' + Date.now());
+  device.tokenHash = SM.hashToken(sha256Bytes_, pepper_(), token);
+  return { token: token, device: device };
+}
+
+/** Answer a write, and remember the answer against its requestId so a retry repeats it. */
+function remember_(op, requestId, data) {
+  var reply = { ok: true, op: op, serverTime: new Date().toISOString(), requestId: requestId || null, data: data };
+  if (requestId) setJsonProp_('REQ_SEEN', SM.rememberRequest(jsonProp_('REQ_SEEN', {}), requestId, reply, Date.now()));
+  return json_(reply);
+}
+
+// ---------------------------------------------------------------------- taps
+function opEvents_(body, device) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var stored = storeEvents_(body.events, device.name || body.device || 'Shop tablet');
+    touchDevice_(device, body.status || {});
+    heartbeat_(device.name || 'Shop tablet', body.status || {}, new Date(), device);
+    return done_('events', { accepted: stored.accepted, inserted: stored.inserted });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * An rc3 tablet: `{key, device, events, status}` with no `op`. The first such POST adopts this
+ * shop's one shop tablet registration (legacy: no token yet), so the upgraded app can claim that
+ * same row instead of being refused as a second tablet.
+ */
+function legacyPost_(body) {
+  if (!keyOk_(body.key)) return json_({ ok: false, error: 'bad key' });
+  if (!legacyPostsOn_()) return json_({ ok: false, error: 'bad key' });
+  configure_();
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var name = String(body.device || 'Shop tablet');
+    var legacyDevice = adoptLegacyTablet_(name);
+    var stored = storeEvents_(body.events, name);
+    touchDevice_(legacyDevice, body.status || {});
+    heartbeat_(name, body.status || {}, new Date(), legacyDevice);
+    return json_({ ok: true, accepted: stored.accepted, inserted: stored.inserted });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** The registry row for a tablet that has no token yet. Made once, then reused. */
+function adoptLegacyTablet_(name) {
+  var list = devices_();
+  var existing = null;
+  SM.activeDevices(list, 'shop_tablet').forEach(function (d) { if (d.legacy) existing = d; });
+  if (existing) return existing;
+  if (!SM.canRegisterTablet(list).ok) return null;          // a real tablet already holds the slot
+  var row = { id: SM.nextDeviceId(list), kind: 'shop_tablet', name: name, empId: null,
+              createdAt: new Date().toISOString(), lastSeenAt: null, appVersion: '',
+              revokedAt: null, legacy: true, pending: 0, tokenHash: '' };
+  saveDevice_(row);
+  renderDevicesTab_();
+  return row;
+}
+
+/** Write taps into the Time log, deduplicated by event_id. Shared by the op and the legacy path. */
+function storeEvents_(events, deviceName) {
+  var sh = sheet_(T.log);
+  var n = sh.getLastRow() - 1;
+  var have = {};
+  if (n > 0) sh.getRange(2, 1, n, 1).getValues().forEach(function (r) { have[String(r[0])] = true; });
+  var names = {};
+  employees_().forEach(function (x) { names[x.id] = x.name; });
+  var now = new Date();
+  var rows = [], accepted = [];
+  (events || []).slice().sort(function (a, b) { return String(a.tablet_time) < String(b.tablet_time) ? -1 : 1; })
+    .forEach(function (ev) {
+      if (!ev || !ev.event_id) return;
+      accepted.push(ev.event_id);                    // already stored also counts as accepted
+      if (have[ev.event_id] || SM.ACTIONS.indexOf(ev.action) < 0) return;
+      have[ev.event_id] = true;
+      var stamp = new Date(ev.tablet_time);
+      // Time (E) is what the report reads and what a manager may correct; Tablet time (L) is
+      // the same moment kept untouched, so a correction still knows what it replaced.
+      rows.push([ev.event_id, ev.emp_id, names[ev.emp_id] || '', ev.action, stamp, now,
+                 String(deviceName || ''), '', '', '', '', stamp]);
+    });
+  if (rows.length) sh.getRange(sh.getLastRow() + 1, 1, rows.length, LOG_HEAD.length).setValues(rows);
+  return { accepted: accepted, inserted: rows.length };
+}
+
+/**
+ * Keep the registry's own view of a device fresh: when it was last heard from, and what it holds.
+ *
+ * `pending` and the app version are only touched when a status really came with the request. A
+ * bootstrap carries none, and zeroing the count there would make *Replace shop tablet* promise
+ * that a tablet with taps still on it has nothing to lose.
+ */
+function touchDevice_(device, st) {
+  if (!device) return;
+  device.lastSeenAt = new Date().toISOString();
+  if (st && (st.version !== undefined || st.pending !== undefined)) {
+    device.appVersion = String(st.version || device.appVersion || '');
+    device.pending = Number(st.pending) || 0;
+  }
+  saveDevice_(device);
+}
+
+/**
+ * The Tablet status row for this device. Device type and Device id are the appended columns;
+ * a row is matched by id for a device that has one, and by name for an rc3 tablet.
+ */
+function heartbeat_(name, st, now, device) {
   var sh = sheet_(T.tab);
   var vals = sh.getDataRange().getValues();
-  var row = [device, now, Number(st.pending) || 0, st.oldest ? new Date(st.oldest) : '', st.persisted ? 'Yes' : 'No',
-             String(st.version || ''), ''];
+  var kind = device && device.kind === 'manager' ? 'Manager device' : 'Shop tablet';
+  var id = (device && device.id) || '';
+  var row = [name, now, Number(st.pending) || 0, st.oldest ? new Date(st.oldest) : '',
+             st.persisted ? 'Yes' : 'No', String(st.version || ''), '', kind, id];
   for (var i = 1; i < vals.length; i++) {
-    if (vals[i][0] === device) { row[6] = vals[i][6]; sh.getRange(i + 1, 1, 1, row.length).setValues([row]); return; }
+    var sameId = id && String(vals[i][8]) === id;
+    var sameName = !id && vals[i][0] === name;
+    if (sameId || sameName) {
+      row[6] = vals[i][6];                                  // keep "Alerted for"
+      sh.getRange(i + 1, 1, 1, row.length).setValues([row]);
+      return;
+    }
   }
   sh.appendRow(row);
 }
@@ -538,6 +1025,9 @@ function tabletCheck_(now) {
   for (var i = 1; i < vals.length; i++) {
     var last = vals[i][1];
     if (!(last instanceof Date)) continue;
+    // Only the shop tablet. A manager's phone being off is not an incident; the shop tablet being
+    // off is. (Column H is the appended Device type; an rc3 row has nothing there and counts.)
+    if (String(vals[i][7]) === 'Manager device') continue;
     var stamp = last.toISOString();
     if ((now - last) / 36e5 < s.offlineHours || vals[i][6] === stamp || !s.emails.length) continue;
     MailApp.sendEmail(s.emails.join(','), s.shopName + ' — ShiftMate tablet is offline',

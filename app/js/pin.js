@@ -16,14 +16,36 @@ var SMPin = (function () {
   var LOCK_MS = 60 * 1000;
 
   // ------------------------------------------------------------------ hashing
+  /**
+   * Which salt a cached pinHash was made with (docs/M6-PLAN.md §2.4a).
+   *
+   *   'sha256-salt-v2'  PIN_SALT, which bootstrap sends in `policy`. Since M6-0 — it is why the
+   *                     pairing key no longer has to be stored on this tablet.
+   *   'sha256-v1'       the pairing key, which is what a 1.0.x tablet salted with. Still accepted,
+   *                     because an upgraded tablet keeps its saved key until it has claimed its
+   *                     device registration, and must go on checking PINs in the meantime.
+   *
+   * An algorithm this app does not know returns null, and the caller refuses the PIN rather than
+   * comparing against a hash it cannot reproduce.
+   */
+  var ALGO_LEGACY = 'sha256-v1';
+  var ALGO_SALT = 'sha256-salt-v2';
+
+  function saltFor(policy, conn) {
+    var algo = (policy && policy.pinAlgo) || ALGO_LEGACY;
+    var salt = algo === ALGO_SALT ? (policy && policy.pinSalt) : (conn && conn.key);
+    if (algo !== ALGO_LEGACY && algo !== ALGO_SALT) return null;
+    return salt ? { algo: algo, salt: String(salt) } : null;
+  }
+
   /** Exactly the string backend/Logic.gs pinHash() hashes. */
-  function hashInput(pairingKey, empId, pin) {
-    return String(pairingKey) + ':' + String(empId) + ':' + String(pin).trim();
+  function hashInput(salt, empId, pin) {
+    return String(salt) + ':' + String(empId) + ':' + String(pin).trim();
   }
 
   /** sha256Hex is injected: (string) -> hex string or Promise of one. */
-  function pinHash(sha256Hex, pairingKey, empId, pin) {
-    return Promise.resolve(sha256Hex(hashInput(pairingKey, empId, pin)));
+  function pinHash(sha256Hex, salt, empId, pin) {
+    return Promise.resolve(sha256Hex(hashInput(salt, empId, pin)));
   }
 
   /** Compare two hex hashes without an early exit. */
@@ -36,12 +58,25 @@ var SMPin = (function () {
     return diff === 0;
   }
 
-  /** Does `pin` match this employee's pinHash from bootstrap? */
-  function verify(sha256Hex, pairingKey, empId, pin, expectedHash) {
-    if (!/^\d{4}$/.test(String(pin))) return Promise.resolve(false);
-    return pinHash(sha256Hex, pairingKey, empId, pin).then(function (h) {
+  /**
+   * Does `pin` match this employee's pinHash from bootstrap?
+   *
+   * `length` is that employee's own PIN length — 4 for staff, 6 for a manager — which bootstrap
+   * reports per person so the keypad knows when to submit and this knows what to accept.
+   */
+  function verify(sha256Hex, salt, empId, pin, expectedHash, length) {
+    var n = Number(length) || 4;
+    if (!new RegExp('^\\d{' + n + '}$').test(String(pin))) return Promise.resolve(false);
+    return pinHash(sha256Hex, salt, empId, pin).then(function (h) {
       return sameHash(h, expectedHash);
     });
+  }
+
+  /** The same check, given bootstrap's `policy` and the saved connection instead of a bare salt. */
+  function verifyWith(sha256Hex, policy, conn, emp, pin) {
+    var info = saltFor(policy, conn);
+    if (!info || !emp) return Promise.resolve(false);
+    return verify(sha256Hex, info.salt, emp.id, pin, emp.pinHash, emp.pinLength);
   }
 
   /** WebCrypto SHA-256 — the tablet's sha256Hex. Only touched in a browser. */
@@ -117,8 +152,9 @@ var SMPin = (function () {
   }
 
   return {
-    MAX_FAILS: MAX_FAILS, LOCK_MS: LOCK_MS,
+    MAX_FAILS: MAX_FAILS, LOCK_MS: LOCK_MS, ALGO_LEGACY: ALGO_LEGACY, ALGO_SALT: ALGO_SALT,
     hashInput: hashInput, pinHash: pinHash, sameHash: sameHash, verify: verify,
+    saltFor: saltFor, verifyWith: verifyWith,
     browserSha256Hex: browserSha256Hex,
     isLocked: isLocked, lockedMsLeft: lockedMsLeft, recordFailure: recordFailure,
     clearFailures: clearFailures, registerAttempt: registerAttempt, pruneLocks: pruneLocks,

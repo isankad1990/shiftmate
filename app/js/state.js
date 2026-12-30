@@ -246,6 +246,37 @@ var SMState = (function () {
   function looksLikePairingKey(key) { return /^\d{8}$/.test(String(key || '').trim()); }
 
   /**
+   * How many digits this person's PIN has, so the keypad submits on the right one.
+   *
+   * `bootstrap` reports it per employee (`pinLength`), because a manager uses 6 digits and staff 4,
+   * and a manager who still has a PIN from before M6 has 4 until the ShiftMate admin resets it.
+   * The fallbacks are for a cached staff list from an older deployment, which has no pinLength:
+   * then a manager is assumed to be on the old 4-digit PIN, which is what that deployment issued.
+   */
+  function pinLengthOf(emp, policy) {
+    var n = Number(emp && emp.pinLength);
+    if (n === 4 || n === 6) return n;
+    if (emp && emp.manager && policy && policy.managerPinStrict) {
+      return Number(policy.managerPinLength) || 6;
+    }
+    return 4;
+  }
+
+  /**
+   * A manager still on a 4-digit PIN: the app nags until the ShiftMate admin sets a 6-digit one.
+   *
+   * The Sheet's own answer wins when it gave one — `SM.pinShape` says `false` once 4-digit manager
+   * PINs stop being accepted at all, because then there is nothing left to nag about: that manager
+   * cannot sign in until the admin resets the PIN. The length is only a fallback for a cached staff
+   * list from a deployment that predates the field.
+   */
+  function pinNeedsUpgrade(emp) {
+    if (!emp || !emp.manager) return false;
+    if (typeof emp.pinNeedsUpgrade === 'boolean') return emp.pinNeedsUpgrade;
+    return Number(emp.pinLength) === 4;
+  }
+
+  /**
    * How far the tablet clock is from the server's, in ms (positive = the tablet is ahead).
    * `serverTime` was true somewhere between the request going out and the answer arriving,
    * so it is compared with the middle of that window — otherwise a slow reply would look
@@ -475,6 +506,7 @@ var SMState = (function () {
     todaySteps: todaySteps, mainButton: mainButton, confirmText: confirmText,
     makeEvent: makeEvent, noBreakPair: noBreakPair,
     looksLikeWebAppUrl: looksLikeWebAppUrl, looksLikePairingKey: looksLikePairingKey,
+    pinLengthOf: pinLengthOf, pinNeedsUpgrade: pinNeedsUpgrade,
     clockDrift: clockDrift, driftIsBad: driftIsBad,
     openShiftsBefore: openShiftsBefore, mergeOpenShifts: mergeOpenShifts,
     fmtTime: fmtTime, fmtDuration: fmtDuration, fmtDate: fmtDate, fmtDayKey: fmtDayKey, fmtAgo: fmtAgo,

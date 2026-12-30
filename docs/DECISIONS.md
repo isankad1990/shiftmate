@@ -67,18 +67,23 @@ to being overruled.
 
 ## PINs
 
-- **The pairing key is the owner's master code**, offered on the Manager screen as "Use pairing
-  key" at any time, not only before first setup. Without it, a shop with no manager-flagged
-  employee could not reach the Manager screen at all.
+- **The pairing key is the ShiftMate admin's master code**, offered on the Manager screen as "Use
+  pairing key" at any time, not only before first setup. Without it, a shop with no manager-flagged
+  employee could not reach the Manager screen at all. *(Since M6-0 it is checked by the server, so
+  that door needs Wi-Fi — see "The auth spine".)*
 - **One keypad does staff PINs, manager PINs and the 8-digit pairing key**, with the same
   3-strikes / 1-minute lockout on all three. The lockout is stored per lock key; the pairing key
   has no employee, so it uses the reserved id `__pairing__`.
 - **A manager's lockout is the same counter as their staff sign-in**, because it is the same
   person and the same PIN — three wrong tries anywhere locks both.
-- **The pairing key is stored on the tablet, so a 4-digit PIN could be brute-forced from it.**
-  Accepted: offline PIN checks are the whole point, and this is a shop time clock, not a bank.
-- **An employee with no valid 4-digit PIN does not appear on Home**, because `bootstrap` filters
-  them out. Accepted; the owner guide (M6) explains it.
+- ~~**The pairing key is stored on the tablet, so a 4-digit PIN could be brute-forced from it.**~~
+  **Half reversed in M6-0:** the key is no longer stored anywhere but the Sheet. The hashes are now
+  salted with `PIN_SALT`, which *is* sent to every device, so a stolen tablet still allows an offline
+  brute force — accepted, and answered by the runbook — but it no longer gives up the admin key with
+  it. See "The auth spine".
+- **An employee with no valid PIN does not appear on Home**, because `bootstrap` filters them out:
+  4 digits for staff, 6 for a manager (4 as well until `MANAGER_PIN_STRICT` is on). Accepted; the
+  owner guide explains it.
 
 ## Setup and the manager screens
 
@@ -391,6 +396,73 @@ Everything in §4 of `docs/DEPLOY.md` passed on the Pixel Tablet emulator except
   - **Either way the badge is baked into the cached `index.html`**, because Netlify injects it as it
     serves the page and `sw.js` caches what it is given. Turning it off reaches a tablet only with
     the next `APP_VERSION`.
+
+## The auth spine (M6-0, 31 Dec 2026)
+
+The plan is `docs/M6-PLAN.md`; these are the decisions that came out of building it.
+
+- **A device proves which device it is; a person proves who they are. Both, for every write.**
+  A tap needs only the device token, because a tap must work when nobody is standing there. A
+  manager write needs the token *and* the 6-digit PIN, which the server checks against the
+  Employees sheet on every single request. An admin write needs the token *and* the pairing key.
+  There is no session: the 5-minute unlock window on the device is a convenience, never an
+  authorisation.
+- **The pairing key is no longer stored on any device.** *(Isanka, M6-0 — "Change A".)* It used to
+  be, because `pinHash` was salted with it and the offline PIN check needs the salt. That made the
+  admin's master key hostage to the offline feature. `PIN_SALT` — a per-shop random value that is
+  *not* a secret and is sent in every `bootstrap` — now does the salting, so the key is typed once
+  when a tablet is connected, used to get a token, and forgotten.
+- **`policy.pinAlgo` is how that happened without a flag day.** A legacy GET is answered with hashes
+  salted by the pairing key and `pinAlgo: 'sha256-v1'`; a token POST with `PIN_SALT` and
+  `'sha256-salt-v2'`. The app reads the field and picks the matching verifier, and refuses to check
+  a PIN at all against an algorithm it does not know rather than guessing. The same field is the
+  escape hatch if a slow hash is ever worth it (`docs/M6-PLAN.md` §12.5).
+- **`Change pairing key…` rotates `PIN_SALT` too.** One action, so the stolen-tablet runbook stays
+  short: every hash cached on the stolen device dies, and every real device reconnects and takes a
+  fresh staff list — which rotating the key already required.
+- **The ShiftMate admin door is online-only; a manager's own PIN still opens the panel offline.**
+  *(M6-0, judgement call, and the one real loss in Change A.)* With no key stored there is nothing to
+  compare typed digits with, so `adminSignIn` asks the server. That is no loss in itself — everything
+  behind the admin door needs the network anyway — but it does mean a shop with no manager flagged
+  **and** no Wi-Fi cannot reach the panel. `tests/e2e/devices.spec.js` pins both halves: the admin
+  door says "Could not reach…", and E001's PIN opens the read-only panel with Sync now enabled.
+- **A revoked device is told it was removed, not that it is unknown.** `REVOKED` and `BAD_TOKEN` need
+  different sentences because they need different fixes, and a tablet that says "ShiftMate removed
+  this device" is diagnosable from another city. It keeps its outbox either way: a device loses its
+  access, never its records.
+- **The one-shop-tablet rule lives on the server, and the refusal carries the evidence.**
+  `SHOP_TABLET_EXISTS` names the tablet holding the slot, when it was last heard from and how many
+  taps it still has waiting, because that is exactly what decides whether replacing it loses
+  anything. An app could not be trusted with this rule: it is the licence.
+- **`pending` is only updated when a status really came with the request.** Found while reviewing:
+  a `bootstrap` carries no status, and zeroing the count there would have made *Replace shop tablet*
+  promise that a tablet with unsent taps had nothing to lose.
+- **There are two lockout counters, and they may disagree.** The tablet's keypad keeps its own (so
+  it works offline) and the Sheet keeps its own (so it decides). A tablet rebooted mid-lock, or a
+  second device, puts them out of step. That is deliberate: **the server's counter decides whether a
+  write happens; the tablet's only decides whether the keypad takes more digits.**
+  `tests/pin.test.js` feeds identical runs of attempts to both copies and asserts they agree
+  step for step, the way `buildShifts` and `floorMinute` are pinned.
+- **The router's rules are data, not a chain of ifs.** `SM.OPS` lists what each operation needs and
+  `SM.authorise` applies it in a fixed order, so one test per row of `docs/M6-PLAN.md` §2.2 proves
+  the whole matrix — including that `events` is the only write a device can make with nothing but
+  its token.
+- **Nothing identifying is logged.** `setup()` used to end with `Logger.log('Pairing key: …')`; an
+  execution log is readable long afterwards, so that line is gone. The key is read from *Show tablet
+  connection details*.
+- **Tokens are hashed with a pepper and plain SHA-256, and that is correct.** A 256-bit random token
+  has nothing to brute-force, so a slow hash would buy nothing; the pepper is there so a leaked copy
+  of the registry alone cannot be tested against guesses. The slow-hash question is about six-digit
+  PINs, and is answered in `docs/M6-PLAN.md` §12.5.
+- **An rc3 tablet keeps working, and claims its own registration.** The legacy GET and the key-signed
+  POST still answer; the first such POST creates the shop-tablet row with `legacy: true` and no
+  token, and `claimTablet` turns that same row into a real one — same id, same history, same *Tablet
+  status* line. So our own upgrade cannot trip the one-tablet rule, and a shop with no Wi-Fi on
+  upgrade day loses nothing: the claim is simply retried on the next `online`.
+- **The tests load `Logic.gs` in a vm context, so M6-0's assertions compare values, not identity.**
+  `deepStrictEqual` rejects a structurally identical object from another realm, which is why
+  `backend/test/backend.test.js` now has a one-line `plain()` helper for the functions that return
+  objects. Same realm problem as the note under "Code and tests", met from the other side.
 
 ## Code and tests
 

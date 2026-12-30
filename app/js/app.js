@@ -19,6 +19,7 @@
     setInterval(SMUi.tickClocks, 1000);
     SMSync.onChange(function () { SMUi.refresh(); });
     SMUpdate.start();                    // keep a copy of the app on the tablet
+    SMAuth.start();                      // forget a typed PIN when the page goes away
 
     SMDb.requestPersist()
       .then(function () { return SMUi.reload(); })
@@ -31,7 +32,11 @@
         SMUi.goHome();                     // cached employees and taps: works offline
         SMSync.start();
         SMSync.heartbeat();                // say hello to the Sheet right after a restart
-        return SMSync.refreshBootstrap().then(function () { return SMUi.refresh(); });
+        // Upgraded from 1.0.x? Trade the saved pairing key for a device token and forget the key.
+        // It needs the network, so it is simply tried again on the next `online` event.
+        return SMSync.claimRegistration()
+          .then(function () { return SMSync.refreshBootstrap(); })
+          .then(function () { return SMUi.refresh(); });
       })
       .catch(function (err) {
         console.error('[shiftmate] start-up failed', err);

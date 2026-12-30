@@ -16,6 +16,8 @@ test.afterAll(async () => { await server.stop(); });
 test.beforeEach(async () => {
   server.state.sheet.length = 0;
   server.state.today = h.seededToday();
+  // one shop tablet per shop (M6-0): without this, the second test to connect is refused
+  server.state.devices.length = 0;
 });
 
 async function fillSetup(page, { url, key, device }) {
@@ -119,8 +121,14 @@ test('a good link and key are saved, and the tablet goes to Home with the staff 
     await expect(page.locator('#staff-grid .staff-tile')).toHaveCount(6);
     await expect(page.locator('#home-shop')).toHaveText('Sunrise Café · Time clock');
 
+    // Change A: the token is saved, the pairing key is NOT (docs/M6-PLAN.md §2.4a)
     const conn = await h.savedConn(page);
-    expect(conn).toMatchObject({ key: '12345678', device: 'Counter tablet', url: GOOD_URL });
+    expect(conn).toMatchObject({ device: 'Counter tablet', url: GOOD_URL, deviceKind: 'shop_tablet' });
+    expect(conn.key).toBe('');
+    expect(conn.token).toMatch(/^[0-9a-f]{64}$/);
+    expect(conn.deviceId).toBe('D1');
+    // and the field it was typed into is emptied too, so it is not left sitting in the DOM
+    await expect(page.locator('#setup-key')).toHaveValue('');
 
     // the device name reaches the Sheet's Tablet status tab
     await expect.poll(() => server.state.lastDevice).toBe('Counter tablet');

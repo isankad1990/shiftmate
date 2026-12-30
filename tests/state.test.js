@@ -527,3 +527,55 @@ test('tablet and backend agree on what a web app link looks like', () => {
   ];
   urls.forEach((u) => assert.strictEqual(S.looksLikeWebAppUrl(u), SM.looksLikeWebAppUrl(u), String(u)));
 });
+
+// ================================================================= M6-0: PIN lengths
+// The keypad submits on the last digit, so it has to know how many digits this person has
+// (docs/M6-PLAN.md §4.3). bootstrap says so per employee; these are the fallbacks.
+test('the keypad length comes from the employee, not from a guess', () => {
+  assert.strictEqual(S.pinLengthOf({ id: 'E002', pinLength: 4 }, {}), 4);
+  assert.strictEqual(S.pinLengthOf({ id: 'E001', manager: true, pinLength: 6 }, {}), 6);
+  // a manager who still has a 4-digit PIN from before M6 keeps typing four
+  assert.strictEqual(S.pinLengthOf({ id: 'E001', manager: true, pinLength: 4 }, {}), 4);
+});
+
+test('a cached staff list from an older deployment has no pinLength, and reads as four', () => {
+  assert.strictEqual(S.pinLengthOf({ id: 'E002' }, null), 4);
+  assert.strictEqual(S.pinLengthOf({ id: 'E001', manager: true }, null), 4,
+    'which is what that deployment issued');
+  // unless the Sheet says 4-digit manager PINs are no longer accepted
+  assert.strictEqual(S.pinLengthOf({ id: 'E001', manager: true },
+    { managerPinStrict: true, managerPinLength: 6 }), 6);
+  assert.strictEqual(S.pinLengthOf(null, null), 4, 'and nothing at all is still a keypad');
+});
+
+test('a nonsense pinLength is ignored rather than drawn', () => {
+  assert.strictEqual(S.pinLengthOf({ pinLength: 0 }, {}), 4);
+  assert.strictEqual(S.pinLengthOf({ pinLength: 8 }, {}), 4);
+  assert.strictEqual(S.pinLengthOf({ pinLength: 'six' }, {}), 4);
+});
+
+test('the app nags a manager who is still on four digits, and nobody else', () => {
+  assert.strictEqual(S.pinNeedsUpgrade({ manager: true, pinLength: 4, pinNeedsUpgrade: true }), true);
+  assert.strictEqual(S.pinNeedsUpgrade({ manager: true, pinLength: 4 }), true, 'an older reply');
+  assert.strictEqual(S.pinNeedsUpgrade({ manager: true, pinLength: 6 }), false);
+  assert.strictEqual(S.pinNeedsUpgrade({ manager: false, pinLength: 4 }), false, 'staff are meant to have 4');
+  assert.strictEqual(S.pinNeedsUpgrade(null), false);
+});
+
+test('the tablet and the Sheet agree on what length each person types', () => {
+  // SM.pinShape decides it in the Sheet; SMState.pinLengthOf reads what it sent. Same answer,
+  // or the keypad would submit on the wrong digit.
+  [
+    { pin: '1234', manager: false },
+    { pin: '0420', manager: true },
+    { pin: '481902', manager: true },
+  ].forEach((emp) => {
+    [false, true].forEach((strict) => {
+      const shape = SM.pinShape(emp, strict);
+      const sent = { manager: emp.manager, pinLength: shape.length, pinNeedsUpgrade: shape.needsUpgrade };
+      assert.strictEqual(S.pinLengthOf(sent, { managerPinStrict: strict, managerPinLength: 6 }),
+        shape.length, `${emp.pin} strict=${strict}`);
+      assert.strictEqual(S.pinNeedsUpgrade(sent), shape.needsUpgrade, `${emp.pin} strict=${strict}`);
+    });
+  });
+});

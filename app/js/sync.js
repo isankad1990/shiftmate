@@ -30,27 +30,70 @@ var SMSync = (function () {
   }
 
   // ------------------------------------------------------------------ requests
-  function getJson(url) {
-    return fetch(url, { redirect: 'follow' }).then(function (res) { return res.json(); });
-  }
+  /**
+   * Since M6-0 every call is a POST with the device token in the body, and nothing travels in a
+   * URL (docs/M6-PLAN.md §2.1). A tablet with no token yet — one upgraded from 1.0.x that has not
+   * claimed its registration — keeps using the old shapes, which the Sheet still answers, until
+   * the claim goes through.
+   */
+  function hasToken(conn) { return !!(conn && conn.token); }
 
-  /** GET ?key= — health check, used by the setup screen. */
+  /** POST {op:'health'} — used when connecting. The old GET is the fallback for a saved key. */
   function health(conn) {
-    return getJson(conn.url + '?key=' + encodeURIComponent(conn.key));
+    if (hasToken(conn)) return SMAuth.post(conn, 'health', null, {});
+    return fetch(conn.url + '?key=' + encodeURIComponent(conn.key), { redirect: 'follow' })
+      .then(function (res) { return res.json(); });
   }
 
-  /** GET ?key=&op=bootstrap — shop name, employees with pinHash, today's taps. */
+  /** The staff list, their pinHashes, today's taps, the open shifts and the PIN policy. */
   function fetchBootstrap(conn) {
-    return getJson(conn.url + '?key=' + encodeURIComponent(conn.key) + '&op=bootstrap');
+    if (hasToken(conn)) {
+      return SMAuth.post(conn, 'bootstrap', null, { status: null }).then(unwrap);
+    }
+    return fetch(conn.url + '?key=' + encodeURIComponent(conn.key) + '&op=bootstrap', { redirect: 'follow' })
+      .then(function (res) { return res.json(); });
   }
 
-  /** POST — string body, no headers. `events: []` with a status is a valid heartbeat. */
+  /**
+   * A reply in the new envelope carries its payload in `data`; the legacy shapes are flat. The
+   * screens only ever see the flat shape, so this is the one place that knows the difference.
+   */
+  function unwrap(reply) {
+    if (!reply || reply.ok !== true) return reply;
+    if (!reply.data) return reply;
+    var out = { ok: true, serverTime: reply.serverTime || null };
+    Object.keys(reply.data).forEach(function (k) { out[k] = reply.data[k]; });
+    return out;
+  }
+
+  /** POST the outbox. `events: []` with a status is a valid heartbeat. */
   function postBatch(conn, events, status) {
+    if (hasToken(conn)) {
+      return SMAuth.post(conn, 'events', null, { events: events, status: status }).then(unwrap);
+    }
     return fetch(conn.url, {
       method: 'POST',
       body: JSON.stringify({ key: conn.key, device: conn.device, events: events, status: status }),
       redirect: 'follow',
     }).then(function (res) { return res.json(); });
+  }
+
+  /**
+   * Connect this device as the shop's one shop tablet: the pairing key goes out once, a token
+   * comes back, and the key is never written to IndexedDB (docs/M6-PLAN.md "Change A").
+   *
+   * `claim` is the rc3 migration: an upgraded tablet takes over the registration its key-signed
+   * POSTs created, instead of being refused as a second shop tablet.
+   */
+  function connectTablet(conn, key, opts) {
+    var op = (opts && opts.claim) ? 'claimTablet' : 'connectTablet';
+    return SMAuth.post(conn, op, { deviceName: conn.device }, { key: key, requestId: newId() })
+      .then(unwrap);
+  }
+
+  function newId() {
+    return (typeof crypto !== 'undefined' && crypto.randomUUID)
+      ? crypto.randomUUID() : String(Date.now()) + '-' + Math.random().toString(16).slice(2);
   }
 
   function buildStatus() {
@@ -74,7 +117,7 @@ var SMSync = (function () {
         var events = r[0], status = r[1];
         if (!events.length && !force) return { skipped: 'nothing waiting' };
         return postBatch(conn, events, status).then(function (data) {
-          if (!data || !data.ok) throw new Error((data && data.error) || 'server said no');
+          if (!data || !data.ok) throw new Error(replyError(data, 'server said no'));
           var accepted = data.accepted || [];
           var isAccepted = {};
           accepted.forEach(function (id) { isAccepted[id] = true; });
@@ -153,7 +196,11 @@ var SMSync = (function () {
     return (now || Date.now()) - lastForcedAt >= HEARTBEAT_EVERY_MS;
   }
 
-  /** Network failures read as "Failed to fetch"; the manager needs something it can act on. */
+  /**
+   * Network failures read as "Failed to fetch"; the manager needs something it can act on.
+   * The server's own error codes carry a `message` with them, and those are used as they stand —
+   * this is for what the browser throws and for the two legacy strings an older Sheet still sends.
+   */
   function friendlyError(err) {
     var message = err && err.message ? err.message : String(err);
     if (/failed to fetch|networkerror|load failed/i.test(message)) {
@@ -164,35 +211,105 @@ var SMSync = (function () {
     return message;
   }
 
+  /** What a failed reply says, in a sentence: the server's own message, or its code. */
+  function replyError(reply, fallback) {
+    if (!reply) return fallback;
+    if (reply.message) return reply.message;
+    if (reply.error === 'bad key') return 'The pairing key was not accepted.';
+    if (reply.error === 'bad json') return 'The link answered, but not with ShiftMate.';
+    return reply.error || fallback;
+  }
+
   /**
-   * Setup: check a connection WITHOUT saving it. Both the health check and bootstrap must
-   * pass, so the manager cannot save a link that answers but holds no staff list.
+   * Setup: connect this tablet as the shop's one shop tablet, and save what comes back.
+   *
+   * The order matters. The link and the key are checked for shape before the network is touched;
+   * then the server issues a device token; then the staff list is read with that token. Only a
+   * token that the server really issued is saved, and the pairing key is never saved at all —
+   * `conn` is built without one (docs/M6-PLAN.md "Change A").
+   *
+   * A second shop tablet is refused by the server, not by this app: the reply says which tablet
+   * already holds the slot and how much it still has waiting.
    */
-  function testConnection(conn) {
+  function connect(conn, key) {
     if (!SMState.looksLikeWebAppUrl(conn.url)) {
-      return Promise.resolve({ ok: false,
+      return Promise.resolve({ ok: false, field: 'url',
         error: 'That is not the web app link. It should start https://script.google.com/macros/s/ and end /exec.' });
     }
-    if (!SMState.looksLikePairingKey(conn.key)) {
-      return Promise.resolve({ ok: false, error: 'The pairing key is 8 digits.' });
+    if (!SMState.looksLikePairingKey(key)) {
+      return Promise.resolve({ ok: false, field: 'key', error: 'The pairing key is 8 digits.' });
     }
-    return health(conn).then(function (reply) {
-      if (!reply || !reply.ok) throw new Error((reply && reply.error) || 'The link did not answer as ShiftMate.');
-      var startedAt = Date.now();
-      return fetchBootstrap(conn).then(function (data) {
-        if (!data || !data.ok) throw new Error((data && data.error) || 'Could not read the staff list.');
-        return { ok: true, data: data, startedAt: startedAt, finishedAt: Date.now() };
+    var saved = { url: conn.url, device: conn.device, key: '', token: '', deviceId: '',
+                  deviceKind: 'shop_tablet' };
+    return connectTablet(saved, key, {}).then(function (reply) {
+      if (!reply || !reply.ok) {
+        return { ok: false, field: reply && reply.error === 'BAD_KEY' ? 'key' : null,
+                 error: replyError(reply, 'The link did not answer as ShiftMate.'),
+                 existing: reply && reply.existing };
+      }
+      saved.token = reply.token;
+      saved.deviceId = reply.deviceId;
+      saved.deviceKind = reply.deviceKind || 'shop_tablet';
+      // the token is this device's identity from here on; the key is not written anywhere
+      return SMDb.setConn(saved).then(function () {
+        var startedAt = Date.now();
+        return fetchBootstrap(saved).then(function (data) {
+          if (!data || !data.ok) {
+            return { ok: false, error: replyError(data, 'Could not read the staff list.') };
+          }
+          return applyBootstrap(data, startedAt, Date.now())
+            .then(function () { return { ok: true, data: data }; });
+        });
       });
     }).catch(function (err) {
       return { ok: false, error: friendlyError(err) };
     });
   }
 
-  /** Save a connection that testConnection() has already proved, with its staff list. */
-  function saveConnection(conn, tested) {
-    return SMDb.setConn(conn)
-      .then(function () { return applyBootstrap(tested.data, tested.startedAt, tested.finishedAt); })
-      .then(function () { return { ok: true }; });
+  /**
+   * An upgraded 1.0.x tablet: it still has the pairing key it saved, and no token. Claim the
+   * device registration its key-signed POSTs created, then forget the key for good.
+   *
+   * Until this succeeds the tablet keeps syncing the old way, so a shop with no Wi-Fi on upgrade
+   * day loses nothing and nobody is locked out (docs/M6-PLAN.md §2.7).
+   */
+  function claimRegistration() {
+    return SMDb.getConn().then(function (conn) {
+      if (!conn || conn.token || !conn.key) return { skipped: 'nothing to claim' };
+      return connectTablet(conn, conn.key, { claim: true }).then(function (reply) {
+        if (!reply || !reply.ok) {
+          return { ok: false, error: replyError(reply, 'Could not claim this tablet.') };
+        }
+        return SMDb.setConn({ url: conn.url, device: conn.device, key: '', token: reply.token,
+                              deviceId: reply.deviceId, deviceKind: reply.deviceKind || 'shop_tablet' })
+          .then(function () { return refreshBootstrap(); })
+          .then(function () { return { ok: true, deviceId: reply.deviceId }; });
+      });
+    }).catch(function (err) {
+      return { ok: false, error: friendlyError(err) };
+    });
+  }
+
+  /** The ShiftMate admin's key, checked by the server — it is not stored on this tablet. */
+  function adminSignIn(key) {
+    return SMDb.getConn().then(function (conn) {
+      if (!conn) return { ok: false, error: 'This tablet is not connected.' };
+      SMAuth.setAdminKey(key);
+      if (!conn.token) {
+        // a 1.0.x tablet that has not claimed yet still holds the key it saved, so it can check
+        // the digits itself — exactly as that version did
+        var matches = SMPin.sameHash(String(key), String(conn.key || ''));
+        if (!matches) SMAuth.clearAdminKey();
+        return { ok: matches, error: matches ? null : 'That pairing key didn’t match.' };
+      }
+      return SMAuth.post(conn, 'adminSignIn', null, { admin: true }).then(function (reply) {
+        if (reply && reply.ok) return { ok: true };
+        return { ok: false, error: replyError(reply, 'That pairing key didn’t match.'),
+                 code: reply && reply.error };
+      });
+    }).catch(function (err) {
+      return { ok: false, error: friendlyError(err) };
+    });
   }
 
   function applyBootstrap(data, startedAt, finishedAt) {
@@ -213,7 +330,7 @@ var SMSync = (function () {
       // moment, so setBootstrap() keeps anything confirmed after it (see db.js)
       var startedAt = Date.now();
       return fetchBootstrap(conn).then(function (data) {
-        if (!data || !data.ok) throw new Error((data && data.error) || 'server said no');
+        if (!data || !data.ok) throw new Error(replyError(data, 'server said no'));
         return applyBootstrap(data, startedAt, Date.now())
           .then(function () { return { ok: true, employees: (data.employees || []).length }; });
       });
@@ -250,7 +367,9 @@ var SMSync = (function () {
   function start() {
     if (started) return;
     started = true;
-    window.addEventListener('online', function () { syncNow('online'); refreshBootstrap(); });
+    window.addEventListener('online', function () {
+      claimRegistration().then(function () { syncNow('online'); refreshBootstrap(); });
+    });
     window.addEventListener('offline', function () { emit({ reason: 'offline' }); });
     // Back from a sleeping screen or from the background: report in now, not in 30 s.
     document.addEventListener('visibilitychange', function () {
@@ -264,7 +383,8 @@ var SMSync = (function () {
     SYNC_EVERY_MS: SYNC_EVERY_MS, HEARTBEAT_EVERY_MS: HEARTBEAT_EVERY_MS,
     BOOTSTRAP_EVERY_MS: BOOTSTRAP_EVERY_MS,
     health: health, fetchBootstrap: fetchBootstrap, postBatch: postBatch, buildStatus: buildStatus,
-    testConnection: testConnection, saveConnection: saveConnection, friendlyError: friendlyError,
+    connect: connect, connectTablet: connectTablet, claimRegistration: claimRegistration,
+    adminSignIn: adminSignIn, replyError: replyError, friendlyError: friendlyError,
     syncNow: syncNow, heartbeat: heartbeat, heartbeatDue: heartbeatDue,
     refreshBootstrap: refreshBootstrap, record: record,
     onChange: onChange, start: start,

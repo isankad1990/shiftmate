@@ -72,25 +72,44 @@ function seededToday() {
 }
 
 /**
- * Put the connection into IndexedDB exactly as the manager screen will in M3, then reload.
+ * Put the connection into IndexedDB exactly as the setup screen writes it, then reload.
  * The app itself has no test hook: the tests write the same row the app reads.
+ *
+ * Since M6-0 that row holds a device token and NO pairing key (docs/M6-PLAN.md "Change A"),
+ * so the token is registered with the fake server first, the way connectTablet would.
  */
 async function connect(page, server, device = 'Shop tablet') {
+  const issued = server.issueToken('shop_tablet', device);
+  await writeConn(page, { url: server.url, device, key: '', token: issued.token,
+                          deviceId: issued.deviceId, deviceKind: 'shop_tablet' });
+  await page.reload();
+  await page.waitForSelector('#screen-home:not([hidden])');
+}
+
+/**
+ * A tablet upgraded from 1.0.x: it has the pairing key it saved then and no token, which is what
+ * makes the app claim its device registration on the next sync (docs/M6-PLAN.md §2.7).
+ */
+async function connectLegacy(page, server, device = 'Shop tablet') {
+  await writeConn(page, { url: server.url, device, key: server.key, token: '',
+                          deviceId: '', deviceKind: 'shop_tablet' });
+  await page.reload();
+  await page.waitForSelector('#screen-home:not([hidden])');
+}
+
+async function writeConn(page, conn) {
   await page.goto('/index.html');
   await page.waitForSelector('#screen-setup:not([hidden])');
-  await page.evaluate(({ url, key, device }) => new Promise((resolve, reject) => {
+  await page.evaluate((row) => new Promise((resolve, reject) => {
     const req = indexedDB.open('shiftmate', 1);
     req.onsuccess = () => {
-      const db = req.result;
-      const tx = db.transaction('settings', 'readwrite');
-      tx.objectStore('settings').put({ k: 'conn', url, key, device });
+      const tx = req.result.transaction('settings', 'readwrite');
+      tx.objectStore('settings').put(Object.assign({ k: 'conn' }, row));
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     };
     req.onerror = () => reject(req.error);
-  }), { url: server.url, key: server.key, device });
-  await page.reload();
-  await page.waitForSelector('#screen-home:not([hidden])');
+  }), conn);
 }
 
 /**
@@ -135,7 +154,7 @@ function proxyToFake(page, server, publicUrl) {
 
 /** Tap a staff tile and enter a PIN on the keypad. */
 async function signIn(page, empId, pin) {
-  await page.click(`.staff-tile[data-emp="${empId}"]`);
+  await page.click(`#staff-grid .staff-tile[data-emp="${empId}"]`);
   await page.waitForSelector('#screen-pin:not([hidden])');
   for (const digit of String(pin)) await page.click(`.key[data-key="${digit}"]`);
 }
@@ -174,7 +193,9 @@ function savedConn(page) {
     req.onsuccess = () => {
       const row = req.result.transaction('settings', 'readonly').objectStore('settings').get('conn');
       row.onsuccess = () => resolve(row.result
-        ? { url: row.result.url, key: row.result.key, device: row.result.device } : null);
+        ? { url: row.result.url, key: row.result.key, device: row.result.device,
+            token: row.result.token, deviceId: row.result.deviceId,
+            deviceKind: row.result.deviceKind } : null);
       row.onerror = () => reject(row.error);
     };
     req.onerror = () => reject(req.error);
@@ -210,5 +231,5 @@ const duplicateIds = (server) => {
 };
 
 module.exports = { SHOTS, STAFF, nzToday, nzAt, nzDayKey, shopDayLabel, sheetRow,
-                   seededToday, serverEvent, connect, proxyToFake, signIn,
+                   seededToday, serverEvent, connect, connectLegacy, writeConn, proxyToFake, signIn,
                    pendingCount, seedOutbox, savedConn, bootstrapAt, shot, logFor, duplicateIds };

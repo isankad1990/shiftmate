@@ -174,8 +174,9 @@
   <div class="panel">
     <div class="panel-card setup-card">
       <h1 id="setup-title">Connect this tablet</h1>
-      <p>In the Google Sheet, open <strong>ShiftMate &rsaquo; Show tablet connection details</strong>
-         and copy the two values from there.</p>
+      <p>In the ShiftMate Google Sheet, open <strong>ShiftMate &rsaquo; Show tablet connection details</strong>
+         and copy the two values from there. The pairing key is used once to connect this tablet and
+         is not saved on it.</p>
 
       <div class="field">
         <label class="field-label" for="setup-url">Web app link</label>
@@ -200,7 +201,7 @@
       <div class="result" id="setup-result" role="status" hidden></div>
 
       <button type="button" class="primary-btn btn-block" id="setup-save">Save and test</button>
-      <p class="muted small">Nothing is saved until the link and the key both work.</p>
+      <p class="muted small">Nothing is saved until the link and the key both work. The key itself is never saved.</p>
     </div>
   </div>
 </section>
@@ -285,6 +286,7 @@
 <script src="js/version.js"></script>
 <script src="js/state.js"></script>
 <script src="js/pin.js"></script>
+<script src="js/auth.js"></script>
 <script src="js/db.js"></script>
 <script src="js/sync.js"></script>
 <script src="js/ui.js"></script>

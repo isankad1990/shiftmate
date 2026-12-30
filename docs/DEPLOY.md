@@ -383,8 +383,34 @@ in the tablet's outbox and are sent the moment it is reconnected. The Tablet sta
 tablet offline until then (and may email an offline alert), and the staff PIN hashes change with the key,
 so the tablet picks up a fresh staff list on reconnecting.
 
+Since M6-0 this also rotates **`PIN_SALT`**, so every PIN hash cached on a device becomes useless — which
+is the point if a tablet is missing. The full runbook for a stolen shop tablet is, in order:
+**ShiftMate › Devices › Remove a device…** (its token stops working at once) → **Change pairing key…**
+(the salt goes with it) → reset the manager PINs in the Employees tab.
+
 **Check:** on each tablet, Manager shows Connection **Connected** and Waiting to send back at **0**, and
 the Sheet's Tablet status row for it has a fresh *Last seen*.
+
+---
+
+## 6. After the tablet has upgraded to 1.1.x: turn the legacy path off
+
+Up to and including `1.0.0-rc3` the tablet signed its POSTs with the pairing key in the body and read the
+staff list with `GET ?key=…`. The Sheet still answers both, so an upgrade can never lock a shop out — but
+they are a way in that no current app needs, so they get turned off once they are no longer used.
+
+1. Watch the **Devices** tab after the tablet has run `1.1.x` with Wi-Fi: there should be exactly one row,
+   `D1`, type **Shop tablet**, with **Pre-token** *empty*. "Pre-token: yes" means it has not claimed its
+   registration yet — give it a minute with Wi-Fi, or open *Manager* and press **Sync now**.
+2. Check the Manager panel on the tablet: **Connected as** should read *ShiftMate device D1*, not
+   "Older setup — will register itself".
+3. Then, in the Apps Script editor: **Project Settings › Script Properties** → set **`LEGACY_KEY_POSTS`**
+   to `off`. One constant, no redeploy needed (the web app reads it per request).
+4. Check that the tablet still syncs — press **Sync now** and watch *Last seen* move. If it does not, set
+   the property back to `on` and find out why before trying again.
+
+With it off, a `GET ?key=…&op=bootstrap` and a key-signed POST both answer `{"ok":false,"error":"bad key"}`.
+The plain health check (`GET ?key=…`) keeps working either way, because *Set web app link…* uses it.
 
 ---
 
@@ -406,3 +432,9 @@ the Sheet's Tablet status row for it has a fresh *Last seen*.
 | "Could not reach that link" during setup | The link must start `https://script.google.com/macros/s/` and end `/exec` — not `/dev`, not the Sheet URL. |
 | A clock warning on the Manager panel | The emulator's date/time is wrong. Fix it in Android settings, or taps are recorded at the wrong time. |
 | A tap is on the tablet but not in the Sheet | Manager panel → Waiting to send / Oldest waiting, then **Sync now**. Nothing is lost: it waits in the outbox. |
+| "This shop already has a shop tablet" when connecting | The licence is one shop tablet per Sheet. The message names the one holding the slot and what it still has waiting; remove it with **ShiftMate › Devices › Remove a device…** only once you are sure those taps are either synced or lost on purpose. |
+| "ShiftMate removed this device" on the tablet | Its token was revoked in **Devices**. Connect it again (Manager › Change connection). It kept every tap it was holding. |
+| "This device is not connected to ShiftMate" | The tablet's token is not in the registry — usually the Sheet was replaced or its properties were cleared. Connect it again with the pairing key. |
+| The ShiftMate admin door says "Could not reach…" | Since M6-0 the pairing key is checked by the Sheet, so that door needs Wi-Fi. Use a manager's own PIN to open the panel offline. |
+| A manager cannot sign in after the upgrade | Their PIN is still 4 digits, which is fine (the app nags but allows it) **unless** `MANAGER_PIN_STRICT` is `true`. Either set a 6-digit PIN in the Employees tab, or remove that property. |
+| "Too many wrong tries" on the pairing key | Five wrong keys in fifteen minutes freezes it for fifteen, and emails the report address. Wait it out. |

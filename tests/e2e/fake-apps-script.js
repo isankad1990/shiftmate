@@ -80,7 +80,87 @@ function start(options) {
     shopName: opts.shopName,
     lastStatus: null,
     lastDevice: null,
+    // M6-0: the device registry, the PIN salt and the ops the tablet now posts
+    devices: [],
+    pinSalt: 'e2e0salt0for0the0fake0apps0scrip',
+    managerPinStrict: false,
+    managerDeviceLimit: 5,
+    legacyPosts: true,
+    lastOp: null,
+    ops: [],
   };
+
+  /** A device row plus its token, the way connectTablet issues one. */
+  function issueToken(kind, name, empId) {
+    const token = crypto.randomUUID().replace(/-/g, '') + crypto.randomUUID().replace(/-/g, '');
+    const id = `D${state.devices.length + 1}`;
+    state.devices.push({ id, kind: kind || 'shop_tablet', name: name || 'Shop tablet',
+                         empId: empId || null, token, revokedAt: null, legacy: false,
+                         lastSeenAt: null, appVersion: '', pending: 0 });
+    return { token, deviceId: id, deviceKind: kind || 'shop_tablet' };
+  }
+
+  const deviceFor = (token) => state.devices.find((d) => d.token && d.token === token) || null;
+  const activeTablet = () => state.devices.find((d) => d.kind === 'shop_tablet' && !d.revokedAt) || null;
+
+  /**
+   * The staff list exactly as the real bootstrapData_ builds it. `algo` decides the salt: the
+   * pairing key for a legacy GET, PIN_SALT for a token POST (docs/M6-PLAN.md §2.4a).
+   */
+  function bootstrapPayload(algo) {
+    const salt = algo === 'sha256-v1' ? opts.key : state.pinSalt;
+    const today = shopDay(new Date());
+    const log = state.today.concat(state.sheet).map((r) => ({
+      event_id: r.event_id, emp_id: r.emp_id, action: r.action,
+      time: new Date(r.time || r.tablet_time),
+    }));
+    const payload = {
+      ok: true,
+      serverTime: new Date().toISOString(),
+      shopName: state.shopName,
+      employees: state.employees.map((e) => {
+        const length = String(e.pin).length;
+        return { id: e.id, name: e.name, manager: !!e.manager, pinLength: length,
+                 pinNeedsUpgrade: !!e.manager && length === 4,
+                 pinHash: pinHashFor(salt, e.id, e.pin) };
+      }),
+      today: log.filter((r) => shopDay(r.time) === today)
+        .map((r) => ({ event_id: r.event_id, emp_id: r.emp_id, action: r.action, time: r.time.toISOString() })),
+      // the Sheet's own reading of the fortnight before today, from backend/Logic.gs
+      openShifts: SM.openShiftsBefore(log, today, OPEN_SHIFT_DAYS)
+        .map((s) => ({ emp_id: s.emp_id, date: s.date })),
+      policy: {
+        pinAlgo: algo,
+        staffPinLength: 4,
+        managerPinLength: 6,
+        managerPinStrict: state.managerPinStrict,
+        managerDeviceLimit: state.managerDeviceLimit,
+      },
+    };
+    if (algo === 'sha256-salt-v2') payload.policy.pinSalt = state.pinSalt;
+    if (state.omitOpenShifts) delete payload.openShifts;
+    return payload;
+  }
+
+  /** Store taps, deduplicated by event_id, exactly as storeEvents_ does. */
+  function storeEvents(events) {
+    const have = new Set(state.sheet.map((r) => r.event_id));
+    const accepted = [];
+    let inserted = 0;
+    const sorted = (events || []).slice().sort((a, b) =>
+      String(a.tablet_time) < String(b.tablet_time) ? -1 : 1);
+    for (const ev of sorted) {
+      if (!ev || !ev.event_id) continue;
+      accepted.push(ev.event_id);                       // already stored still counts as accepted
+      if (have.has(ev.event_id)) continue;
+      have.add(ev.event_id);
+      if (!['in', 'break_start', 'break_end', 'no_break', 'out'].includes(ev.action)) continue;
+      state.sheet.push({ event_id: ev.event_id, emp_id: ev.emp_id, action: ev.action,
+                         tablet_time: ev.tablet_time, received: new Date().toISOString() });
+      inserted++;
+    }
+    return { accepted, inserted };
+  }
 
   const echo = http.createServer((req, res) => {
     const url = new URL(req.url, `http://127.0.0.1:${opts.echoPort}`);
@@ -111,28 +191,12 @@ function start(options) {
     if (req.method === 'GET') {
       if (url.searchParams.get('key') !== opts.key) return redirect({ ok: false, error: 'bad key' });
       if (url.searchParams.get('op') === 'bootstrap') {
+        if (!state.legacyPosts) return redirect({ ok: false, error: 'bad key' });
         state.bootstraps++;
         // the real doGet reads the Time log as it stands when the request arrives, so the
-        // answer is built now even if it is held back
-        const today = shopDay(new Date());
-        const log = state.today.concat(state.sheet).map((r) => ({
-          event_id: r.event_id, emp_id: r.emp_id, action: r.action,
-          time: new Date(r.time || r.tablet_time),
-        }));
-        const payload = {
-          ok: true,
-          serverTime: new Date().toISOString(),
-          shopName: state.shopName,
-          employees: state.employees.map((e) => ({
-            id: e.id, name: e.name, manager: !!e.manager, pinHash: pinHashFor(opts.key, e.id, e.pin),
-          })),
-          today: log.filter((r) => shopDay(r.time) === today)
-            .map((r) => ({ event_id: r.event_id, emp_id: r.emp_id, action: r.action, time: r.time.toISOString() })),
-          // the Sheet's own reading of the fortnight before today, from backend/Logic.gs
-          openShifts: SM.openShiftsBefore(log, today, OPEN_SHIFT_DAYS)
-            .map((s) => ({ emp_id: s.emp_id, date: s.date })),
-        };
-        if (state.omitOpenShifts) delete payload.openShifts;
+        // answer is built now even if it is held back. A legacy GET is salted with the pairing
+        // key, which is what a 1.0.x tablet hashes with.
+        const payload = bootstrapPayload('sha256-v1');
         if (state.holdBootstrap) {
           state.held.push(() => redirect(payload));   // answer later, with this older view
           return undefined;
@@ -153,7 +217,109 @@ function start(options) {
       state.posts++;
       let body;
       try { body = JSON.parse(raw); } catch (err) { return redirect({ ok: false, error: 'bad json' }); }
+      state.lastOp = body.op || null;
+      state.ops.push(body.op || '(legacy)');
+
+      // ---------------------------------------------------------- M6-0 ops
+      if (body.op) {
+        const op = String(body.op);
+        // the same sentences Code.gs sends, so the tests see the words a real tablet would
+        const MESSAGES = {
+          BAD_OP: 'This ShiftMate Sheet does not know that operation. It may need a new version deployed.',
+          BAD_TOKEN: 'This device is not connected to ShiftMate. Connect it again.',
+          REVOKED: 'ShiftMate removed this device. Ask ShiftMate to connect it again.',
+          WRONG_DEVICE_KIND: 'This device cannot do that.',
+          BAD_KEY: 'That pairing key was not accepted.',
+          BAD_PIN: 'That PIN didn’t match.',
+          NOT_MANAGER: 'That person is not a manager.',
+          NOT_FOUND: 'ShiftMate could not find that person.',
+          SHOP_TABLET_EXISTS: 'This shop already has a shop tablet.',
+        };
+        const fail = (error, extra) => redirect(Object.assign(
+          { ok: false, op, error, message: MESSAGES[error] || error }, extra || {}));
+        const done = (data) => redirect({ ok: true, op, serverTime: new Date().toISOString(),
+                                          requestId: body.requestId || null, data: data || {} });
+
+        if (op === 'connectTablet' || op === 'claimTablet') {
+          if (body.key !== opts.key) return fail('BAD_KEY');
+          const name = (body.payload && body.payload.deviceName) || 'Shop tablet';
+          const legacyRow = state.devices.find((d) => d.kind === 'shop_tablet' && d.legacy && !d.revokedAt);
+          if (op === 'claimTablet' && legacyRow) {
+            legacyRow.legacy = false;
+            legacyRow.name = name;
+            legacyRow.token = crypto.randomUUID().replace(/-/g, '') + crypto.randomUUID().replace(/-/g, '');
+            return done({ token: legacyRow.token, deviceId: legacyRow.id,
+                          deviceKind: 'shop_tablet', claimed: true });
+          }
+          const live = activeTablet();
+          if (live) {
+            return fail('SHOP_TABLET_EXISTS', { existing: { id: live.id, name: live.name,
+                                                            lastSeenAt: live.lastSeenAt, pending: live.pending } });
+          }
+          return done(Object.assign(issueToken('shop_tablet', name), { claimed: false }));
+        }
+
+        if (op === 'health') return done({ shopName: state.shopName });
+
+        const device = body.token ? deviceFor(body.token) : null;
+        if (!body.token || !device) return fail('BAD_TOKEN');
+        if (device.revokedAt) return fail('REVOKED');
+
+        if (op === 'adminSignIn') {
+          if (body.key !== opts.key) return fail('BAD_KEY');
+          return done({ admin: true });
+        }
+
+        if (op === 'managerSignIn') {
+          const auth = body.auth || {};
+          const emp = state.employees.find((e) => e.id === auth.empId);
+          if (!emp) return fail('NOT_FOUND');
+          if (String(auth.pin) !== String(emp.pin)) return fail('BAD_PIN', { triesLeft: 2 });
+          if (!emp.manager) return fail('NOT_MANAGER');
+          return done({ empId: emp.id, name: emp.name, manager: true, pinLength: String(emp.pin).length });
+        }
+
+        if (op === 'bootstrap') {
+          if (device.kind !== 'shop_tablet' && device.kind !== 'manager') return fail('WRONG_DEVICE_KIND');
+          state.bootstraps++;
+          device.lastSeenAt = new Date().toISOString();
+          const payload = bootstrapPayload('sha256-salt-v2');
+          payload.device = { id: device.id, kind: device.kind, name: device.name };
+          const reply = { ok: true, op, serverTime: payload.serverTime, data: payload };
+          if (state.holdBootstrap) {
+            state.held.push(() => redirect(reply));
+            return undefined;
+          }
+          return redirect(reply);
+        }
+
+        if (op === 'events') {
+          if (device.kind !== 'shop_tablet') return fail('WRONG_DEVICE_KIND');
+          if (state.failNext) {
+            state.failNext = false;
+            return fail('BAD_TOKEN');
+          }
+          state.lastDevice = body.device;
+          state.lastStatus = body.status || null;
+          if (!(body.events || []).length) state.heartbeats++;   // a status with no taps
+          device.lastSeenAt = new Date().toISOString();
+          device.appVersion = (body.status && body.status.version) || device.appVersion;
+          device.pending = (body.status && body.status.pending) || 0;
+          const stored = storeEvents(body.events);
+          if (state.loseNextReply) {                      // the row is written, the tablet never hears back
+            state.loseNextReply = false;
+            req.destroy();
+            return undefined;
+          }
+          return done({ accepted: stored.accepted, inserted: stored.inserted });
+        }
+
+        return fail('BAD_OP');
+      }
+
+      // ---------------------------------------------------------- legacy (an rc3 tablet)
       if (body.key !== opts.key) return redirect({ ok: false, error: 'bad key' });
+      if (!state.legacyPosts) return redirect({ ok: false, error: 'bad key' });
       if (state.failNext) {
         state.failNext = false;
         return redirect({ ok: false, error: 'bad key' });
@@ -163,29 +329,21 @@ function start(options) {
       state.lastStatus = body.status || null;
       if (!(body.events || []).length) state.heartbeats++;   // a status with no taps
 
-      const have = new Set(state.sheet.map((r) => r.event_id));
-      const accepted = [];
-      let inserted = 0;
-      // the real doPost sorts by tablet_time before writing
-      const events = (body.events || []).slice().sort((a, b) =>
-        String(a.tablet_time) < String(b.tablet_time) ? -1 : 1);
-      for (const ev of events) {
-        if (!ev || !ev.event_id) continue;
-        accepted.push(ev.event_id);                       // already stored still counts as accepted
-        if (have.has(ev.event_id)) continue;
-        have.add(ev.event_id);
-        if (!['in', 'break_start', 'break_end', 'no_break', 'out'].includes(ev.action)) continue;
-        state.sheet.push({ event_id: ev.event_id, emp_id: ev.emp_id, action: ev.action,
-                           tablet_time: ev.tablet_time, received: new Date().toISOString() });
-        inserted++;
+      // the first key-signed POST adopts this shop's one shop tablet registration, with no token
+      if (!state.devices.some((d) => d.kind === 'shop_tablet' && !d.revokedAt)) {
+        state.devices.push({ id: `D${state.devices.length + 1}`, kind: 'shop_tablet',
+                             name: String(body.device || 'Shop tablet'), empId: null, token: '',
+                             revokedAt: null, legacy: true, lastSeenAt: new Date().toISOString(),
+                             appVersion: '', pending: 0 });
       }
 
+      const stored = storeEvents(body.events);
       if (state.loseNextReply) {                          // the row is written, the tablet never hears back
         state.loseNextReply = false;
         req.destroy();
-        return;
+        return undefined;
       }
-      return redirect({ ok: true, accepted, inserted });
+      return redirect({ ok: true, accepted: stored.accepted, inserted: stored.inserted });
     });
   });
 
@@ -196,6 +354,8 @@ function start(options) {
           url: `http://127.0.0.1:${opts.execPort}/exec`,
           key: opts.key,
           state,
+          /** Register a device and hand back its token, as connectTablet would. */
+          issueToken,
           /** Let every held bootstrap answer now, with the view it had when it arrived. */
           releaseBootstraps: () => { const held = state.held.splice(0); held.forEach((send) => send()); return held.length; },
           stop: () => Promise.all([

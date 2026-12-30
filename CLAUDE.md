@@ -32,8 +32,12 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
 5. **`no_break` is sent with `tablet_time` 1 ms *before* the matching `out`.**
 6. **Offline start-up:** a service worker caches the app shell; the employee list (with PIN hashes) and today's
    taps are cached in IndexedDB from the last `bootstrap`, so PIN checks and "who is working" work offline.
-7. **PINs never stored in plain text on the tablet.** Compare `sha256hex(pairingKey + ':' + empId + ':' + pin)`
-   (WebCrypto) with `pinHash` from bootstrap. 3 wrong tries → that employee's sign-in locked for 1 minute.
+7. **PINs never stored in plain text on the tablet.** Compare `sha256hex(salt + ':' + empId + ':' + pin)`
+   (WebCrypto) with `pinHash` from bootstrap, where the salt is `policy.pinSalt` (`pinAlgo`
+   `sha256-salt-v2`) or, for a 1.0.x app, the pairing key (`sha256-v1`). 3 wrong tries → that
+   employee's sign-in locked for 1 minute. **The pairing key itself is never stored on a device**
+   (M6-0 "Change A"): it is typed once to obtain a device token, and the admin screen asks again
+   each time. Manager PINs are 6 digits, staff 4; `bootstrap` says which per employee.
 8. **Heartbeat:** every 5 min (and with every sync) send `status {pending, oldest, persisted, version}`.
    Call `navigator.storage.persist()` at start-up and report the result.
 9. Bump `APP_VERSION` in `app/js/version.js` on every release so tablets pick up the new version.
@@ -47,8 +51,8 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
 - Do not change the API (`docs/API.md`) without updating both sides and the tests.
 
 ## Commands
-- Backend logic tests: `node --test backend/test/*.test.js`  (41 tests, all must pass)
-- App unit tests: `node --test tests/*.test.js`  (94 tests)
+- Backend logic tests: `node --test backend/test/*.test.js`  (71 tests, all must pass)
+- App unit tests: `node --test tests/*.test.js`  (111 tests)
 - Report formula check (optional, needs LibreOffice recalc script): `RECALC_PY=/path/recalc.py python3 backend/test/validate_report_xlsx.py`
 - App end-to-end tests: `npx playwright test` (Chromium, one worker) against the fake Apps Script in
   `tests/e2e/fake-apps-script.js`, which mimics Apps Script's 302 redirect + CORS header and runs the real
@@ -84,7 +88,20 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
   waits its turn instead of being dropped, and the service worker answers a navigation from the cache only
   for `/` and `/index.html`. `APP_VERSION 1.0.0-rc3`; the Netlify badge is now off in Netlify settings and
   reaches a tablet with this release. See `docs/DECISIONS.md` "The heartbeat that never fired".
-- **Next:** Isanka repastes `Logic.gs` + `Report.gs` + `Code.gs`, deploys a new version, runs
-  **ShiftMate › Set up / repair** (it adds the Tablet time column), re-drops `app/` on Netlify, then repeats
-  `docs/DEPLOY.md` §3a/§3c and §4.8 — including a quiet half hour, which must now produce heartbeats
-  (Tablet status "Last seen" moving on its own, with nobody touching the tablet).
+- **M6 (31 Dec 2026): the plan is `docs/M6-PLAN.md`, approved with three changes** — the shop tablet no
+  longer stores the pairing key (`PIN_SALT` salts `pinHash` instead), `setDeviceLimit` is a Sheet-only
+  licensing setting, and a 48-hour offline grace replaces a pairing-key override on the trial lock screen.
+  Milestones: M6-0 auth spine → M6a trial lock → M6b staff management → M6c time corrections →
+  M6d devices and licensing → M6e hand-over. One at a time; stop and show the tests after each.
+- **M6-0 done (code only), `APP_VERSION 1.1.0-rc1`:** every operation is now a POST with a device token
+  in the body (`docs/API.md`); one shop tablet per shop, enforced by the server; manager PINs verified
+  server-side with the same 3-strike lockout; `requestId` makes writes idempotent; a 1.0.x tablet keeps
+  working and claims its own registration (`claimTablet`). The Sheet gained a **Devices** tab and the
+  properties `PIN_SALT`, `DEVICE_PEPPER`, `MANAGER_DEVICE_LIMIT`, `LEGACY_KEY_POSTS`.
+  Note: the **ShiftMate admin door now needs Wi-Fi** — a manager's own PIN still opens the panel offline.
+- **Next:** Isanka repastes `Logic.gs` + `Code.gs` (and `Report.gs` if it changed), deploys a new version,
+  runs **ShiftMate › Set up / repair** (it adds the Devices tab, the two Tablet status columns, `PIN_SALT`
+  and the pepper), re-drops `app/` on Netlify, then repeats `docs/DEPLOY.md` §3a/§3c and §4.8 — including
+  a quiet half hour, which must produce heartbeats (Tablet status "Last seen" moving on its own). Watch
+  for the tablet claiming its registration: the Devices tab should show one shop tablet with **Pre-token**
+  empty. Then turn `LEGACY_KEY_POSTS` off (`docs/DEPLOY.md` §6). **M6a is not built yet — wait for the OK.**

@@ -528,3 +528,348 @@ test('health reply: every failure names the HTTP code and shows no HTML', () => 
   assert.match(SM.describeHealthReply(200, '{"ok":false,"error":"bad key"}'), /another Sheet/);
   assert.match(SM.describeHealthReply(403, '<html>no</html>'), /Who has access: Anyone/);
 });
+
+// ================================================================= M6-0: the auth spine
+// docs/M6-PLAN.md §2. The router's decisions, the device registry, the PIN rules, the lockout,
+// idempotency and the rate limiter are all pure, so the whole matrix is testable here.
+
+const digest = (s) => Array.from(crypto.createHash('sha256').update(String(s), 'utf8').digest());
+let uuidSeq = 0;
+const uuid = () => `0a1b2c3d-4e5f-6789-abcd-${String(++uuidSeq).padStart(12, '0')}`;
+// Logic.gs is loaded in a vm context, so anything it RETURNS carries that realm's
+// Object.prototype and assert.deepStrictEqual refuses it as "same structure but not
+// reference-equal" (docs/DECISIONS.md "Code and tests"). A JSON round trip brings the value
+// back into this realm; the assertions below are about values, not identity.
+const plain = (v) => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
+const deepEq = (actual, expected, msg) => assert.deepStrictEqual(plain(actual), expected, msg);
+
+const tablet = (over = {}) => Object.assign(
+  { id: 'D1', kind: 'shop_tablet', name: 'Shop tablet', tokenHash: 'hash-1', empId: null,
+    createdAt: '2026-12-30T00:00:00.000Z', lastSeenAt: null, appVersion: '', revokedAt: null,
+    legacy: false, pending: 0 }, over);
+const managerDevice = (over = {}) => tablet(Object.assign({ id: 'D9', kind: 'manager',
+  name: 'Phone', tokenHash: 'hash-9', empId: 'E001' }, over));
+
+// ------------------------------------------------------------------ PIN hashing and the salt
+test('pin hash: the published test vector still holds for the pairing-key rule', () => {
+  assert.strictEqual(SM.pinHashFor('sha256-v1', digest, '12345678', 'E001', '0420'),
+    'e24ecf01b1efecdc2409ac58e97aaa0636e93a2303c082559af5f39b67dcd769');
+});
+
+test('pin hash: the salt rule hashes the same way, with PIN_SALT in place of the key', () => {
+  const salt = 'a'.repeat(32);
+  assert.strictEqual(SM.pinHashFor('sha256-salt-v2', digest, salt, 'E001', '0420'),
+    SM.pinHash(digest, salt, 'E001', '0420'));
+  // and it is NOT the hash the pairing-key rule gives, so a rotation really does invalidate
+  assert.notStrictEqual(SM.pinHashFor('sha256-salt-v2', digest, salt, 'E001', '0420'),
+    SM.pinHashFor('sha256-v1', digest, '12345678', 'E001', '0420'));
+});
+
+test('pin hash: an unknown algorithm returns null instead of guessing', () => {
+  assert.strictEqual(SM.pinHashFor('pbkdf2-100k-v3', digest, 'salt', 'E001', '0420'), null);
+  assert.strictEqual(SM.pinHashFor('', digest, 'salt', 'E001', '0420'), null);
+});
+
+test('a new PIN salt is 32 hex characters and differs every time', () => {
+  const made = new Set();
+  for (let i = 0; i < 200; i++) {
+    const salt = SM.newPinSalt(uuid, digest);
+    assert.match(salt, /^[0-9a-f]{32}$/);
+    made.add(salt);
+  }
+  assert.strictEqual(made.size, 200);
+});
+
+test('rotating PIN_SALT changes every employee hash at once (the stolen-tablet runbook)', () => {
+  const staff = ['E001', 'E002', 'E003'];
+  const before = staff.map((id) => SM.pinHashFor('sha256-salt-v2', digest, 'salt-one', id, '1234'));
+  const after = staff.map((id) => SM.pinHashFor('sha256-salt-v2', digest, 'salt-two', id, '1234'));
+  before.forEach((hash, i) => assert.notStrictEqual(hash, after[i]));
+});
+
+// ------------------------------------------------------------------ device tokens
+test('device tokens are 64 hex characters and never repeat', () => {
+  const made = new Set();
+  for (let i = 0; i < 100000; i++) {
+    const token = SM.newDeviceToken(uuid, digest, 'pepper', 'D1|' + i);
+    assert.match(token, /^[0-9a-f]{64}$/);
+    made.add(token);
+  }
+  assert.strictEqual(made.size, 100000);
+});
+
+test('two tokens from the same UUIDs but different nonces still differ', () => {
+  const a = SM.newDeviceToken(() => 'same-uuid', digest, 'pepper', 'D1|1');
+  const b = SM.newDeviceToken(() => 'same-uuid', digest, 'pepper', 'D1|2');
+  assert.notStrictEqual(a, b);
+});
+
+test('a token never contains any part of the UUIDs it was made from', () => {
+  const parts = [];
+  const spy = () => { const v = uuid(); parts.push(v); return v; };
+  const token = SM.newDeviceToken(spy, digest, 'pepper', 'D1|x');
+  parts.forEach((p) => {
+    p.split('-').forEach((chunk) => {
+      if (chunk.length >= 8) assert.ok(token.indexOf(chunk) < 0, `${chunk} leaked into the token`);
+    });
+  });
+});
+
+test('the stored hash is peppered, so the same token hashes differently in another Sheet', () => {
+  const token = SM.newDeviceToken(uuid, digest, 'pepper-a', 'D1|1');
+  assert.notStrictEqual(SM.hashToken(digest, 'pepper-a', token),
+    SM.hashToken(digest, 'pepper-b', token));
+  assert.match(SM.hashToken(digest, 'pepper-a', token), /^[0-9a-f]{64}$/);
+});
+
+// ------------------------------------------------------------------ the device registry
+test('one shop tablet per shop: the second is refused, with what the first still holds', () => {
+  deepEq(SM.canRegisterTablet([]), { ok: true });
+  const held = SM.canRegisterTablet([tablet({ name: 'Front counter', pending: 3,
+                                              lastSeenAt: '2026-12-30T01:00:00.000Z' })]);
+  assert.strictEqual(held.ok, false);
+  assert.strictEqual(held.error, 'SHOP_TABLET_EXISTS');
+  assert.strictEqual(held.existing.name, 'Front counter');
+  assert.strictEqual(held.existing.pending, 3);
+});
+
+test('a revoked shop tablet frees the slot; a manager device never takes it', () => {
+  assert.strictEqual(SM.canRegisterTablet([tablet({ revokedAt: '2026-12-30T02:00:00.000Z' })]).ok, true);
+  assert.strictEqual(SM.canRegisterTablet([managerDevice()]).ok, true);
+});
+
+test('manager devices are allowed up to the limit, and then refused', () => {
+  const four = [1, 2, 3, 4].map((n) => managerDevice({ id: 'D' + n, tokenHash: 'h' + n }));
+  assert.strictEqual(SM.canRegisterManagerDevice(four, 5, 'E001').ok, true);
+  const five = four.concat([managerDevice({ id: 'D5', tokenHash: 'h5' })]);
+  const refused = SM.canRegisterManagerDevice(five, 5, 'E001');
+  assert.strictEqual(refused.error, 'DEVICE_LIMIT');
+  assert.strictEqual(refused.limit, 5);
+  assert.strictEqual(refused.inUse, 5);
+  // revoked ones do not count against the licence
+  five[0].revokedAt = '2026-12-30T02:00:00.000Z';
+  assert.strictEqual(SM.canRegisterManagerDevice(five, 5, 'E001').ok, true);
+});
+
+test('revoking a manager device leaves the shop tablet alone', () => {
+  const list = [tablet(), managerDevice({ revokedAt: '2026-12-30T02:00:00.000Z' })];
+  assert.strictEqual(SM.activeDevices(list, 'shop_tablet').length, 1);
+  assert.strictEqual(SM.activeDevices(list, 'manager').length, 0);
+  assert.strictEqual(SM.canRegisterTablet(list).ok, false);     // the tablet still holds its slot
+});
+
+test('device ids keep counting up, even with gaps and revoked rows', () => {
+  assert.strictEqual(SM.nextDeviceId([]), 'D1');
+  assert.strictEqual(SM.nextDeviceId([tablet({ id: 'D1' }), managerDevice({ id: 'D7' })]), 'D8');
+});
+
+test('a token finds its device, revoked or not; an unknown one finds nothing', () => {
+  const list = [tablet({ tokenHash: 'abc' }), managerDevice({ tokenHash: 'def', revokedAt: 'x' })];
+  assert.strictEqual(SM.findDevice(list, 'abc').id, 'D1');
+  assert.strictEqual(SM.findDevice(list, 'def').id, 'D9');      // found, so it can answer REVOKED
+  assert.strictEqual(SM.findDevice(list, 'ghi'), null);
+  assert.strictEqual(SM.findDevice(list, ''), null);            // a legacy row has no hash yet
+});
+
+test('the Devices view shows one row per device and never a token hash', () => {
+  const rows = SM.renderDevices([tablet({ pending: 2 }),
+                                 managerDevice({ revokedAt: '2026-12-31T00:00:00.000Z' })],
+                                new Date('2026-12-31T00:00:00.000Z'));
+  assert.strictEqual(rows.length, 2);
+  assert.strictEqual(rows[0][0], 'D1');
+  assert.strictEqual(rows[0][1], 'Shop tablet');
+  assert.strictEqual(rows[1][1], 'Manager device');
+  assert.match(String(rows[1][7]), /^Removed /);
+  rows.forEach((row) => row.forEach((cell) => {
+    assert.ok(String(cell).indexOf('hash-') < 0, 'no token hash in the view');
+  }));
+});
+
+// ------------------------------------------------------------------ PIN rules
+test('PIN rules: staff 4, managers 6 - and 4 as well until strict is turned on', () => {
+  deepEq(SM.pinRules(false, false), { length: 4, accept: [4] });
+  deepEq(SM.pinRules(false, true), { length: 4, accept: [4] });
+  deepEq(SM.pinRules(true, false), { length: 6, accept: [6, 4] });
+  deepEq(SM.pinRules(true, true), { length: 6, accept: [6] });
+});
+
+test('bootstrap leaves out anyone whose PIN the rules do not accept', () => {
+  const staff = { id: 'E002', pin: '1234', manager: false, active: true };
+  const boss4 = { id: 'E001', pin: '0420', manager: true, active: true };
+  const boss6 = { id: 'E001', pin: '481902', manager: true, active: true };
+  assert.strictEqual(SM.pinUsable(staff, false), true);
+  assert.strictEqual(SM.pinUsable({ id: 'E003', pin: '12', manager: false }, false), false);
+  assert.strictEqual(SM.pinUsable({ id: 'E004', pin: 'abcd', manager: false }, false), false);
+  assert.strictEqual(SM.pinUsable(boss4, false), true, 'upgrade day locks nobody out');
+  assert.strictEqual(SM.pinUsable(boss4, true), false, 'once strict, a 4-digit manager PIN is out');
+  assert.strictEqual(SM.pinUsable(boss6, true), true);
+  // a 6-digit PIN on a staff member is not accepted either: the length says which role it is for
+  assert.strictEqual(SM.pinUsable({ id: 'E005', pin: '481902', manager: false }, false), false);
+});
+
+test('the keypad is told each person own PIN length, and who still needs upgrading', () => {
+  deepEq(SM.pinShape({ pin: '1234', manager: false }, false),
+    { length: 4, needsUpgrade: false });
+  deepEq(SM.pinShape({ pin: '481902', manager: true }, false),
+    { length: 6, needsUpgrade: false });
+  deepEq(SM.pinShape({ pin: '0420', manager: true }, false),
+    { length: 4, needsUpgrade: true });
+  // once strict, a 4-digit manager PIN is not accepted at all, so there is nothing to nag about
+  deepEq(SM.pinShape({ pin: '0420', manager: true }, true),
+    { length: 4, needsUpgrade: false });
+});
+
+test('verifyPin checks the length first, then the value, and refuses inactive people', () => {
+  const boss = { id: 'E001', name: 'Aroha', pin: '481902', manager: true, active: true };
+  deepEq(SM.verifyPin(boss, '481902', true), { ok: true, manager: true });
+  assert.strictEqual(SM.verifyPin(boss, '481903', true).error, 'BAD_PIN');
+  assert.strictEqual(SM.verifyPin(boss, '4819', true).error, 'PIN_LENGTH');
+  assert.strictEqual(SM.verifyPin(boss, '48190a', true).error, 'PIN_LENGTH');
+  assert.strictEqual(SM.verifyPin(null, '481902', true).error, 'NOT_FOUND');
+  assert.strictEqual(SM.verifyPin(Object.assign({}, boss, { active: false }), '481902', true).error,
+    'NOT_FOUND');
+});
+
+// ------------------------------------------------------------------ the lockout
+test('the server lockout is 3 strikes and a minute, exactly like the tablet keypad', () => {
+  const t0 = Date.UTC(2026, 11, 30, 10, 0, 0);
+  let a = SM.registerAttempt({}, 'E001', t0, false);
+  assert.strictEqual(a.triesLeft, 2);
+  assert.strictEqual(a.locked, false);
+  a = SM.registerAttempt(a.locks, 'E001', t0 + 1000, false);
+  assert.strictEqual(a.triesLeft, 1);
+  a = SM.registerAttempt(a.locks, 'E001', t0 + 2000, false);
+  assert.strictEqual(a.locked, true);
+  assert.strictEqual(a.lockedMsLeft, 60000);
+  assert.strictEqual(SM.isLocked(a.locks, 'E001', t0 + 59000), true);
+  assert.strictEqual(SM.isLocked(a.locks, 'E001', t0 + 62001), false);
+  // the right PIN clears the count, and another employee was never affected
+  const ok = SM.registerAttempt(a.locks, 'E001', t0 + 63000, true);
+  deepEq(ok.locks, {});
+  assert.strictEqual(SM.isLocked(a.locks, 'E002', t0 + 2000), false);
+});
+
+test('a finished lock starts a fresh count, and pruning drops what is over', () => {
+  const t0 = Date.UTC(2026, 11, 30, 10, 0, 0);
+  let locks = {};
+  for (let i = 0; i < 3; i++) locks = SM.recordFailure(locks, 'E001', t0 + i);
+  const after = SM.recordFailure(locks, 'E001', t0 + 70000);
+  assert.strictEqual(after.E001.fails, 1, 'the minute expired, so this is strike one again');
+  deepEq(SM.pruneLocks(after, t0 + 200000), { E001: { fails: 1, lockedUntil: 0 } });
+  deepEq(SM.pruneLocks({ E001: { fails: 3, lockedUntil: t0 } }, t0 + 1), {});
+});
+
+// ------------------------------------------------------------------ idempotent writes
+test('the same requestId twice returns the first answer, not a second write', () => {
+  const t0 = Date.UTC(2026, 11, 30, 10, 0, 0);
+  const reply = { ok: true, data: { deviceId: 'D1' } };
+  const seen = SM.rememberRequest({}, 'req-1', reply, t0);
+  deepEq(SM.findRequest(seen, 'req-1'), reply);
+  assert.strictEqual(SM.findRequest(seen, 'req-2'), null);
+  assert.strictEqual(SM.findRequest({}, 'req-1'), null);
+});
+
+test('seen requestIds are pruned to the newest few, and nothing older than a day', () => {
+  const t0 = Date.UTC(2026, 11, 30, 10, 0, 0);
+  let seen = {};
+  for (let i = 0; i < 60; i++) seen = SM.rememberRequest(seen, 'req-' + i, { ok: true, n: i }, t0 + i);
+  assert.strictEqual(Object.keys(seen).length, SM.MAX_REQUESTS);
+  assert.ok(SM.findRequest(seen, 'req-59'), 'the newest is kept');
+  assert.strictEqual(SM.findRequest(seen, 'req-0'), null, 'the oldest fell off');
+  // a day later every one of them is gone
+  deepEq(SM.pruneRequests(seen, t0 + 25 * 60 * 60 * 1000), {});
+});
+
+// ------------------------------------------------------------------ rate limits
+test('five wrong pairing keys freeze the counter for fifteen minutes, and email once', () => {
+  const t0 = Date.UTC(2026, 11, 30, 10, 0, 0);
+  let state = {};
+  let last = null;
+  for (let i = 0; i < 4; i++) {
+    last = SM.rateFail(state, 'pairing', t0 + i * 1000);
+    state = last.state;
+    assert.strictEqual(last.frozen, false, `try ${i + 1} is still allowed`);
+  }
+  last = SM.rateFail(state, 'pairing', t0 + 5000);
+  state = last.state;
+  assert.strictEqual(last.frozen, true);
+  assert.strictEqual(last.justFroze, true, 'the admin is emailed exactly once');
+  assert.strictEqual(SM.rateCheck(state, 'pairing', t0 + 6000).frozen, true);
+  // a sixth try while frozen does not email again
+  const again = SM.rateFail(state, 'pairing', t0 + 7000);
+  assert.strictEqual(again.justFroze, false);
+  // and it thaws by itself
+  assert.strictEqual(SM.rateCheck(state, 'pairing', t0 + 16 * 60 * 1000).frozen, false);
+});
+
+test('tries older than the window do not add up, and invites count separately', () => {
+  const t0 = Date.UTC(2026, 11, 30, 10, 0, 0);
+  let state = {};
+  for (let i = 0; i < 4; i++) state = SM.rateFail(state, 'pairing', t0 + i * 1000).state;
+  const later = SM.rateFail(state, 'pairing', t0 + 16 * 60 * 1000);
+  assert.strictEqual(later.fails, 1, 'the window had passed, so this is try one');
+  assert.strictEqual(SM.rateCheck(later.state, 'invite', t0).frozen, false);
+  // the right key clears the counter outright
+  deepEq(SM.rateClear(later.state, 'pairing'), {});
+});
+
+// ------------------------------------------------------------------ the router's auth matrix
+// One test per row of docs/M6-PLAN.md §2.2, each asserting the code a missing or wrong
+// credential gets. The order of the checks is part of the contract: a revoked device reads
+// REVOKED even when it also presents a wrong key, because that is the more useful sentence.
+test('the router knows its operations, and nothing else', () => {
+  ['health', 'bootstrap', 'events', 'connectTablet', 'claimTablet', 'adminSignIn', 'managerSignIn']
+    .forEach((op) => assert.ok(SM.opSpec(op), `${op} is an operation`));
+  assert.strictEqual(SM.opSpec('deleteEverything'), null);
+  assert.strictEqual(SM.opSpec('toString'), null, 'not an inherited property either');
+  deepEq(SM.authorise(SM.opSpec('nope'), {}), { ok: false, error: 'BAD_OP' });
+});
+
+test('auth matrix: every op, with what it needs and what it refuses', () => {
+  const ok = { ok: true };
+  const good = tablet();
+  const phone = managerDevice();
+  const rows = [
+    ['health', {}, ok],
+    ['bootstrap', { hasToken: true, device: good }, ok],
+    ['bootstrap', { hasToken: true, device: phone }, ok],
+    ['bootstrap', {}, { ok: false, error: 'BAD_TOKEN' }],
+    ['bootstrap', { hasToken: true, device: null }, { ok: false, error: 'BAD_TOKEN' }],
+    ['bootstrap', { hasToken: true, device: tablet({ revokedAt: 'x' }) }, { ok: false, error: 'REVOKED' }],
+    ['events', { hasToken: true, device: good }, ok],
+    ['events', { hasToken: true, device: phone }, { ok: false, error: 'WRONG_DEVICE_KIND' }],
+    ['events', {}, { ok: false, error: 'BAD_TOKEN' }],
+    ['connectTablet', { keyOk: true, requestId: 'r1' }, ok],
+    ['connectTablet', { keyOk: false, requestId: 'r1' }, { ok: false, error: 'BAD_KEY' }],
+    ['connectTablet', { keyOk: true }, { ok: false, error: 'BAD_REQUEST_ID' }],
+    ['claimTablet', { keyOk: true, requestId: 'r1' }, ok],
+    ['claimTablet', { keyOk: false, requestId: 'r1' }, { ok: false, error: 'BAD_KEY' }],
+    ['adminSignIn', { hasToken: true, device: good, keyOk: true }, ok],
+    ['adminSignIn', { hasToken: true, device: good, keyOk: false }, { ok: false, error: 'BAD_KEY' }],
+    ['adminSignIn', { keyOk: true }, { ok: false, error: 'BAD_TOKEN' }],
+    ['managerSignIn', { hasToken: true, device: good, hasAuth: true }, ok],
+    ['managerSignIn', { hasToken: true, device: good, hasAuth: false }, { ok: false, error: 'BAD_PIN' }],
+    ['managerSignIn', { hasAuth: true }, { ok: false, error: 'BAD_TOKEN' }],
+  ];
+  rows.forEach(([op, presented, expected]) => {
+    deepEq(SM.authorise(SM.opSpec(op), presented), expected,
+      `${op} with ${JSON.stringify(presented)}`);
+  });
+});
+
+test('a revoked device is told it was removed, even if its key is wrong too', () => {
+  const presented = { hasToken: true, device: managerDevice({ revokedAt: 'x' }), keyOk: false };
+  deepEq(SM.authorise(SM.opSpec('adminSignIn'), presented),
+    { ok: false, error: 'REVOKED' });
+});
+
+test('taps are the only write a device can make with nothing but its token', () => {
+  Object.keys(SM.OPS).forEach((op) => {
+    const spec = SM.OPS[op];
+    if (op === 'events' || op === 'bootstrap' || op === 'health') return;
+    assert.ok(spec.key || spec.auth, `${op} needs a person secret as well as a device token`);
+  });
+  assert.strictEqual(SM.OPS.events.auth, false);
+  assert.strictEqual(SM.OPS.events.key, false);
+  deepEq(SM.OPS.events.kinds, ['shop_tablet']);
+});

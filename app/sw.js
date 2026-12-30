@@ -38,6 +38,7 @@ var SHELL = [
   'js/version.js',
   'js/state.js',
   'js/pin.js',
+  'js/auth.js',
   'js/db.js',
   'js/sync.js',
   'js/ui.js',

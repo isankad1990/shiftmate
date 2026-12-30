@@ -97,18 +97,28 @@ var SMDb = (function () {
 
   // ------------------------------------------------------------------ connection
   /**
-   * url + pairing key + device name. The pairing key doubles as the owner's master code
-   * on the Manager screen ("Use pairing key"), so nothing else needs storing for that.
+   * url + device token + device id + kind + name.
+   *
+   * The pairing key is NOT here (docs/M6-PLAN.md "Change A"). A tablet types it once to get a
+   * token and then forgets it; the ShiftMate admin screen asks for it again every time it is
+   * opened. `key` only ever holds a value on a tablet upgraded from 1.0.x, which stored one — it
+   * is used to claim the device registration and is cleared the moment that succeeds.
    */
   function getConn() {
     return getRow(SETTINGS, 'conn').then(function (r) {
-      return r && r.url ? { url: r.url, key: r.key, device: r.device } : null;
+      if (!r || !r.url) return null;
+      return { url: r.url, device: r.device, key: r.key || '', token: r.token || '',
+               deviceId: r.deviceId || '', deviceKind: r.deviceKind || 'shop_tablet' };
     });
   }
 
   function setConn(c) {
     return putRow(SETTINGS, { k: 'conn', url: String(c.url || '').trim(),
-                              key: String(c.key || '').trim(), device: String(c.device || '').trim() });
+                              device: String(c.device || '').trim(),
+                              key: String(c.key || '').trim(),
+                              token: String(c.token || '').trim(),
+                              deviceId: String(c.deviceId || '').trim(),
+                              deviceKind: String(c.deviceKind || 'shop_tablet').trim() });
   }
 
   function clearConn() { return delRow(SETTINGS, 'conn'); }
@@ -166,6 +176,11 @@ var SMDb = (function () {
       });
       return putRow(CACHE, { k: 'bootstrap', shopName: b.shopName || '', employees: b.employees || [],
                              today: today, serverTime: b.serverTime || null,
+                             // how to check a PIN offline: which hash the server sent and the salt
+                             // it used (docs/M6-PLAN.md §2.4a). An older deployment sends none, and
+                             // then pin.js falls back to the pairing-key rule an rc3 tablet used.
+                             policy: b.policy || null,
+                             device: b.device || null,
                              // null, not [], when the reply has no openShifts at all: an empty
                              // list means "the Sheet says nobody is stuck", and the manager
                              // screen words the notice differently when it knows that

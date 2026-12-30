@@ -53,7 +53,7 @@ test('the 8-digit pairing key opens the panel too', async ({ page }) => {
   await page.click('#btn-manager');
   await page.click('#use-pairing-key');
 
-  await expect(page.locator('#pin-greeting')).toHaveText('Owner access');
+  await expect(page.locator('#pin-greeting')).toHaveText('ShiftMate admin');
   await expect(page.locator('#pin-dots span')).toHaveCount(8);
   await h.shot(page, '13-pairing-key');
 
@@ -112,7 +112,7 @@ test('a wrong manager PIN three times locks that manager', async ({ page }) => {
   // the same person's staff sign-in uses the same PIN, so it is locked as well
   await page.click('#pin-back');
   await page.click('#signin-close');
-  await page.click('.staff-tile[data-emp="E001"]');
+  await page.click('#staff-grid .staff-tile[data-emp="E001"]');
   await expect(page.locator('#pin-error')).toHaveText('Sign-in locked for 1 minute');
 });
 
@@ -133,7 +133,20 @@ test('with no manager in the Sheet, the pairing key is the way in', async ({ pag
 const blockPosts = (page) => page.route('**/exec', (route) =>
   (route.request().method() === 'POST' ? route.abort() : route.continue()));
 
+/**
+ * Open the panel the way a manager does: their own PIN, checked against the cached pinHash, so
+ * it works with no Wi-Fi. Most of these tests block POSTs, and since M6-0 the ShiftMate admin
+ * door is a POST (the pairing key is not stored on the tablet any more), so it needs the network.
+ */
 async function openPanel(page) {
+  await page.click('#btn-manager');
+  await page.click('#manager-grid .staff-tile[data-emp="E001"]');
+  for (const digit of '0420') await page.click(`.key[data-key="${digit}"]`);
+  await page.waitForSelector('#screen-manager:not([hidden])');
+}
+
+/** The ShiftMate admin door: the pairing key, checked by the server. Needs Wi-Fi. */
+async function openPanelAsAdmin(page) {
   await page.click('#btn-manager');
   await page.click('#use-pairing-key');
   for (const digit of '12345678') await page.click(`.key[data-key="${digit}"]`);

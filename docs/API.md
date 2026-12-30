@@ -1,18 +1,77 @@
-# ShiftMate API (tablet ↔ Google Apps Script web app)
+# ShiftMate API (devices ↔ Google Apps Script web app)
 
 Base URL: the web app URL from **ShiftMate › Show tablet connection details** (`https://script.google.com/macros/s/…/exec`).
-The same menu shows the **pairing key** (8 digits). Both are entered once on the tablet (manager screen).
+The same menu shows the **pairing key** (8 digits). Both are typed into the tablet once, when it is connected —
+the key is used to obtain a device token and is **never saved on the device** (`docs/M6-PLAN.md` "Change A").
 
 Apps Script answers every request with a **302 redirect** to `script.googleusercontent.com`, whose response carries
 `Access-Control-Allow-Origin: *`. Use `fetch(..., { redirect: 'follow' })` (the default). Never send custom headers.
 
-## GET `?key=<pairingKey>` — health check
+Since **M6-0** every operation is a POST whose body is a plain JSON string, with every secret in the body and none
+in a URL. The GET calls below still answer, for an app from 1.0.x that has not upgraded yet, and are turned off
+with the `LEGACY_KEY_POSTS` script property.
+
+## POST envelope (body = JSON string, sent as text/plain)
+```json
+{
+  "op": "bootstrap",
+  "requestId": "uuid",
+  "token": "9c4e… (64 hex, issued by the server)",
+  "device": "Shop tablet",
+  "auth": { "empId": "E001", "pin": "481902" },
+  "key": "12345678",
+  "payload": { }
+}
+```
+Success is `{ "ok": true, "op", "serverTime", "requestId", "data": { … } }`; failure is
+`{ "ok": false, "op", "error": "<CODE>", "message": "<one plain sentence>", … }`.
+
+| op | token | extra | device kinds | what it does |
+|---|---|---|---|---|
+| `health` | — | — | any | `{ok:true}` plus the shop name |
+| `bootstrap` | yes | — | both | the staff list, today's taps, open shifts, the PIN policy |
+| `events` | yes | — | **shop tablet only** | store taps (deduplicated) + heartbeat |
+| `connectTablet` | — | `key`, `requestId` | — | issues this shop's one shop-tablet token |
+| `claimTablet` | — | `key`, `requestId` | — | an upgraded 1.0.x tablet takes over its registration |
+| `adminSignIn` | yes | `key` | both | the ShiftMate admin door, checked by the server |
+| `managerSignIn` | yes | `auth` | both | verify a manager's PIN (3 strikes, 1 minute) |
+
+Error codes: `BAD_JSON` · `BAD_OP` · `BAD_TOKEN` · `REVOKED` · `WRONG_DEVICE_KIND` · `BAD_KEY` · `BAD_PIN`
+(+`triesLeft`) · `PIN_LOCKED` (+`lockedForMs`) · `PIN_LENGTH` · `NOT_MANAGER` · `NOT_FOUND` ·
+`SHOP_TABLET_EXISTS` (+`existing`) · `DEVICE_LIMIT` · `FROZEN` (+`until`) · `BAD_REQUEST_ID`.
+A request with **no** `op` is the legacy tap batch and keeps the old strings `"bad key"` / `"bad json"`, which is
+what 1.0.x's `friendlyError()` understands.
+
+**Device tokens.** 64 hex characters, issued by `connectTablet`/`claimTablet`, shown to the device **once** and
+stored server-side only as `sha256(DEVICE_PEPPER + ':' + token)`. One active **shop tablet** per shop, enforced by
+the server; several **manager devices**, up to a limit set from the Sheet menu. Revoking one answers `REVOKED`,
+never `BAD_TOKEN`, so the app can say what happened.
+
+## POST `{op:'bootstrap', token}`
+`data` is the same shape as the legacy GET below, plus:
+```json
+{
+  "device": { "id": "D1", "kind": "shop_tablet", "name": "Shop tablet" },
+  "policy": { "pinAlgo": "sha256-salt-v2", "pinSalt": "…32 hex…", "staffPinLength": 4,
+              "managerPinLength": 6, "managerPinStrict": false, "managerDeviceLimit": 5 }
+}
+```
+and each employee also carries `pinLength` (4 or 6 — what the keypad submits on) and `pinNeedsUpgrade`
+(a manager still on a PIN from before M6).
+
+## POST `{op:'events', token, device, events[], status{}}`
+Exactly the legacy body without the `key`. The reply is `data: { accepted, inserted }`.
+
+## GET `?key=<pairingKey>` — health check  *(legacy; also what Set web app link… calls)*
 ```json
 { "ok": true, "serverTime": "2026-12-24T01:00:00.000Z" }
 ```
 
-## GET `?key=<pairingKey>&op=bootstrap`
+## GET `?key=<pairingKey>&op=bootstrap` — *legacy, for an app from 1.0.x*
 Call at start-up, every 10 minutes, and on the `online` event. Cache the result in IndexedDB.
+Its `pinHash` is salted with the **pairing key** and `policy.pinAlgo` says `"sha256-v1"`; the POST above salts
+with `PIN_SALT` and says `"sha256-salt-v2"`. The app reads `pinAlgo` and picks the matching verifier, which is
+how the salt moved off the pairing key with no flag day.
 ```json
 {
   "ok": true,
@@ -30,8 +89,11 @@ Call at start-up, every 10 minutes, and on the `online` event. Cache the result 
   ]
 }
 ```
-- Only **active** employees with a valid 4-digit PIN are returned.
-- `pinHash = lowercase hex SHA-256 of  pairingKey + ":" + id + ":" + pin`.
+- Only **active** employees whose PIN the rules accept are returned: 4 digits for staff, 6 for a manager —
+  and 4 for a manager too until `MANAGER_PIN_STRICT` is turned on, so upgrade day locks nobody out.
+- `pinHash = lowercase hex SHA-256 of  salt + ":" + id + ":" + pin`, where the salt is `PIN_SALT`
+  (`sha256-salt-v2`) or, for the legacy GET, the pairing key (`sha256-v1`). `PIN_SALT` is **not a secret** — it is
+  sent to every device; rotating it (which `Change pairing key…` does) kills every cached hash at once.
 - Test vector: key `12345678`, id `E001`, PIN `0420` → `e24ecf01b1efecdc2409ac58e97aaa0636e93a2303c082559af5f39b67dcd769`.
 - `manager` is a boolean (Employees sheet "Manager" checkbox).
 - `today` = taps already on the server for today (shop time). Merge with local unsynced events to show who is working.
@@ -41,7 +103,7 @@ Call at start-up, every 10 minutes, and on the `online` event. Cache the result 
   The tablet shows these to the manager only (it adds anything still in its own outbox). A reply with no
   `openShifts` field at all is an older deployment: the tablet then falls back to its own records and says so.
 
-## POST (body = JSON string, sent as text/plain)
+## POST with no `op` — *legacy tap batch, for an app from 1.0.x*
 ```json
 {
   "key": "12345678",

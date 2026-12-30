@@ -13,6 +13,23 @@ var SM = (function () {
   var FIELD = { in: 'In', break_start: 'Break start', break_end: 'Break end', out: 'Out' };
   var DUP_MS = 2 * 60 * 1000;
 
+  // --- M6-0: roles, devices and PINs (docs/M6-PLAN.md)
+  var STAFF_PIN_LEN = 4;                       // staff clock in and out with 4 digits
+  var MANAGER_PIN_LEN = 6;                     // managers use 6, for everything they do
+  var MAX_FAILS = 3;                           // must stay equal to MAX_FAILS in app/js/pin.js
+  var LOCK_MS = 60 * 1000;                     // must stay equal to LOCK_MS in app/js/pin.js
+  var MAX_REQUESTS = 50;                       // requestIds kept (a Script Property holds ~9 KB)
+  var REQUEST_TTL_MS = 24 * 60 * 60 * 1000;
+  // 'sha256-v1' salts with the pairing key (rc3); 'sha256-salt-v2' salts with PIN_SALT (M6-0).
+  // The hash is the same; only the salt differs, which is what lets rc3 keep working (§2.4a).
+  var PIN_ALGOS = { 'sha256-v1': true, 'sha256-salt-v2': true };
+  var ALGO_LEGACY = 'sha256-v1';
+  var ALGO_SALT = 'sha256-salt-v2';
+  var RATE_LIMITS = {
+    pairing: { tries: 5, windowMs: 15 * 60 * 1000, freezeMs: 15 * 60 * 1000 },
+    invite:  { tries: 5, windowMs: 15 * 60 * 1000, freezeMs: 15 * 60 * 1000 },
+  };
+
   function isDate(x) { return Object.prototype.toString.call(x) === '[object Date]' && !isNaN(x); }
 
   // ------------------------------------------------------------------ whole minutes
@@ -273,10 +290,357 @@ var SM = (function () {
   }
 
   // ------------------------------------------------------------------ PIN hash
-  /** Hex SHA-256 of `${pairingKey}:${empId}:${pin}`; `sha256Bytes` is injected (Apps Script or Node). */
-  function pinHash(sha256Bytes, pairingKey, empId, pin) {
-    var bytes = sha256Bytes(pairingKey + ':' + empId + ':' + String(pin).trim());
+  /**
+   * Hex SHA-256 of `${salt}:${empId}:${pin}`; `sha256Bytes` is injected (Apps Script or Node).
+   *
+   * `salt` used to be the pairing key, which is why the tablet had to store it. Since M6-0 it is
+   * PIN_SALT — a per-shop random value that is sent in `bootstrap` and is NOT a secret — so the
+   * pairing key never has to leave the Sheet (docs/M6-PLAN.md §2.4a, "Change A"). The hash itself is
+   * unchanged, so an rc3 tablet that is still salting with the pairing key keeps working: the
+   * difference is only which value the server puts in, and `policy.pinAlgo` says which it was.
+   */
+  function pinHash(sha256Bytes, salt, empId, pin) {
+    var bytes = sha256Bytes(salt + ':' + empId + ':' + String(pin).trim());
     return bytes.map(function (b) { var v = (b + 256) % 256; return (v < 16 ? '0' : '') + v.toString(16); }).join('');
+  }
+
+  /**
+   * The same hash, named by algorithm, so neither side ever guesses.
+   *   'sha256-v1'       salt = the pairing key   (what rc3 computes; answered to legacy requests)
+   *   'sha256-salt-v2'  salt = PIN_SALT          (M6-0 onwards)
+   * An unknown algorithm returns null — the tablet then refuses to check a PIN rather than
+   * comparing against something it cannot reproduce.
+   */
+  function pinHashFor(algo, sha256Bytes, salt, empId, pin) {
+    if (!PIN_ALGOS[algo]) return null;
+    return pinHash(sha256Bytes, salt, empId, pin);
+  }
+
+  function hexDigest(sha256Bytes, str) {
+    return sha256Bytes(String(str)).map(function (b) {
+      var v = (b + 256) % 256;
+      return (v < 16 ? '0' : '') + v.toString(16);
+    }).join('');
+  }
+
+  /**
+   * A fresh per-shop PIN salt: 32 hex characters. Not a secret — it is sent to every device in
+   * `bootstrap`. Its jobs are to stop one shop's hashes being testable against another's, and to
+   * make every hash a tablet has cached worthless the moment it is rotated (which is what
+   * `Change pairing key…` does, so the stolen-tablet runbook stays one action).
+   */
+  function newPinSalt(uuidFn, sha256Bytes) {
+    return hexDigest(sha256Bytes, String(uuidFn()) + '|' + String(uuidFn())).slice(0, 32);
+  }
+
+  // ------------------------------------------------------------------ device tokens
+  /**
+   * A device token: 64 hex characters (256 bits), server-issued, shown to the device once and
+   * never stored in the clear.
+   *
+   * Four `Utilities.getUuid()` values (v4, 122 random bits each) are mixed with the pepper and a
+   * nonce the caller supplies (a counter and the clock), then digested. The digest is there to give
+   * a fixed width and to make sure no part of a UUID is ever handed out, NOT to create entropy —
+   * the randomness is the UUIDs'.
+   */
+  function newDeviceToken(uuidFn, sha256Bytes, pepper, nonce) {
+    var parts = [];
+    for (var i = 0; i < 4; i++) parts.push(String(uuidFn()));
+    parts.push(String(pepper == null ? '' : pepper), String(nonce == null ? '' : nonce));
+    return hexDigest(sha256Bytes, parts.join('|'));
+  }
+
+  /**
+   * What the registry stores instead of the token. Peppered, so a leaked copy of the registry on
+   * its own cannot be tested against guessed tokens. Plain SHA-256 is right here and a slow hash
+   * would be pointless: the token has 256 bits of entropy, so there is nothing to brute-force.
+   */
+  function hashToken(sha256Bytes, pepper, token) {
+    return hexDigest(sha256Bytes, String(pepper == null ? '' : pepper) + ':' + String(token || ''));
+  }
+
+  // ------------------------------------------------------------------ the device registry
+  function isActiveDevice(d) { return !!d && !d.revokedAt; }
+
+  function activeDevices(devices, kind) {
+    return (devices || []).filter(function (d) {
+      return isActiveDevice(d) && (!kind || d.kind === kind);
+    });
+  }
+
+  function nextDeviceId(devices) {
+    var max = 0;
+    (devices || []).forEach(function (d) {
+      var n = Number(String(d && d.id || '').replace(/^D/, ''));
+      if (isFinite(n) && n > max) max = n;
+    });
+    return 'D' + (max + 1);
+  }
+
+  /** The device this token belongs to, revoked or not. Null when no row matches. */
+  function findDevice(devices, tokenHash) {
+    var found = null;
+    if (!tokenHash) return null;
+    (devices || []).forEach(function (d) { if (d && d.tokenHash && d.tokenHash === tokenHash) found = d; });
+    return found;
+  }
+
+  /**
+   * ONE active shop tablet per shop — the licensing rule, enforced by the server and not by the
+   * app. The refusal carries the existing tablet's name, when it was last seen and how many taps
+   * it says are waiting, because that is what the admin has to weigh up before replacing it.
+   */
+  function canRegisterTablet(devices) {
+    var live = activeDevices(devices, 'shop_tablet');
+    if (!live.length) return { ok: true };
+    var d = live[0];
+    return { ok: false, error: 'SHOP_TABLET_EXISTS',
+             existing: { id: d.id, name: d.name || '', lastSeenAt: d.lastSeenAt || null,
+                         pending: Number(d.pending) || 0, legacy: !!d.legacy } };
+  }
+
+  /** Several manager devices, up to the Sheet's limit (a licensing setting, not an API one). */
+  function canRegisterManagerDevice(devices, limit, empId) {
+    var live = activeDevices(devices, 'manager');
+    var max = Number(limit) > 0 ? Number(limit) : 5;
+    if (live.length >= max) {
+      return { ok: false, error: 'DEVICE_LIMIT', limit: max, inUse: live.length };
+    }
+    return { ok: true, empId: empId || null };
+  }
+
+  /** Rows for the Sheet's Devices tab — a rendered view; the script property is the truth. */
+  function renderDevices(devices, now) {
+    return (devices || []).map(function (d) {
+      return [d.id || '', d.kind === 'manager' ? 'Manager device' : 'Shop tablet', d.name || '',
+              d.empId || '', d.createdAt ? new Date(d.createdAt) : '',
+              d.lastSeenAt ? new Date(d.lastSeenAt) : '', d.appVersion || '',
+              d.revokedAt ? 'Removed ' + String(d.revokedAt).slice(0, 10) : 'Active',
+              d.legacy ? 'yes' : ''];
+    });
+  }
+
+  // ------------------------------------------------------------------ PIN rules
+  /**
+   * Manager PINs are 6 digits, staff PINs 4 — and a manager clocks in and out with the same
+   * 6-digit PIN, because it is one person with one secret.
+   *
+   * `strict` is MANAGER_PIN_STRICT. While it is false a manager may still use a 4-digit PIN left
+   * over from before M6, so upgrade day locks nobody out; the app nags instead. Flipping it to true
+   * is the one-line switch that makes 6 the only length accepted.
+   */
+  function pinRules(isManager, strict) {
+    if (!isManager) return { length: STAFF_PIN_LEN, accept: [STAFF_PIN_LEN] };
+    return strict ? { length: MANAGER_PIN_LEN, accept: [MANAGER_PIN_LEN] }
+                  : { length: MANAGER_PIN_LEN, accept: [MANAGER_PIN_LEN, STAFF_PIN_LEN] };
+  }
+
+  /** Is this employee's stored PIN one the rules accept? (bootstrap leaves out anyone it is not.) */
+  function pinUsable(emp, strict) {
+    var pin = String(emp && emp.pin || '').trim();
+    if (!/^\d+$/.test(pin)) return false;
+    return pinRules(!!(emp && emp.manager), strict).accept.indexOf(pin.length) >= 0;
+  }
+
+  /**
+   * What the keypad should expect for this employee: the length of the PIN they actually have, so
+   * it auto-submits on the right digit. `needsUpgrade` is the manager still on four digits.
+   */
+  function pinShape(emp, strict) {
+    var pin = String(emp && emp.pin || '').trim();
+    var manager = !!(emp && emp.manager);
+    var rules = pinRules(manager, strict);
+    return { length: pin.length || rules.length,
+             needsUpgrade: manager && pin.length === STAFF_PIN_LEN && rules.accept.indexOf(STAFF_PIN_LEN) >= 0 };
+  }
+
+  /** Check a typed PIN against the Employees sheet. Length first, so the reason is specific. */
+  function verifyPin(emp, pin, strict) {
+    var typed = String(pin == null ? '' : pin).trim();
+    if (!emp) return { ok: false, error: 'NOT_FOUND' };
+    if (!emp.active) return { ok: false, error: 'NOT_FOUND' };
+    var rules = pinRules(!!emp.manager, strict);
+    if (rules.accept.indexOf(typed.length) < 0) return { ok: false, error: 'PIN_LENGTH', expected: rules.length };
+    if (!/^\d+$/.test(typed)) return { ok: false, error: 'PIN_LENGTH', expected: rules.length };
+    if (typed !== String(emp.pin || '').trim()) return { ok: false, error: 'BAD_PIN' };
+    return { ok: true, manager: !!emp.manager };
+  }
+
+  // ------------------------------------------------------------------ the PIN lockout
+  // A mirror of SMPin in app/js/pin.js: same 3 strikes, same minute, same shape, so the tablet's
+  // keypad and the server cannot disagree about what "locked" means. tests/state.test.js feeds the
+  // same run of attempts to both copies and asserts the results are identical.
+  //
+  // The two counters are separate on purpose (a tablet rebooted mid-lock, a second device): the
+  // server's decides whether a WRITE happens, the tablet's only decides whether the keypad takes
+  // more digits.
+  function lockEntry(locks, key) {
+    var e = locks && locks[key];
+    return { fails: (e && e.fails) || 0, lockedUntil: (e && e.lockedUntil) || 0 };
+  }
+
+  function copyLocks(locks) {
+    var out = {};
+    Object.keys(locks || {}).forEach(function (k) {
+      out[k] = { fails: locks[k].fails, lockedUntil: locks[k].lockedUntil };
+    });
+    return out;
+  }
+
+  function lockedMsLeft(locks, key, now) {
+    var left = lockEntry(locks, key).lockedUntil - Number(now);
+    return left > 0 ? left : 0;
+  }
+
+  function isLocked(locks, key, now) { return lockedMsLeft(locks, key, now) > 0; }
+
+  function clearFailures(locks, key) {
+    var out = copyLocks(locks);
+    delete out[key];
+    return out;
+  }
+
+  function recordFailure(locks, key, now) {
+    var out = copyLocks(locks), e = lockEntry(out, key), t = Number(now);
+    var expired = e.lockedUntil && e.lockedUntil <= t;
+    var fails = expired ? 1 : e.fails + 1;
+    var lockedUntil = fails >= MAX_FAILS ? t + LOCK_MS : (e.lockedUntil > t ? e.lockedUntil : 0);
+    out[key] = { fails: fails, lockedUntil: lockedUntil };
+    return out;
+  }
+
+  function registerAttempt(locks, key, now, ok) {
+    var next = ok ? clearFailures(locks, key) : recordFailure(locks, key, now);
+    return {
+      ok: !!ok,
+      locks: next,
+      locked: isLocked(next, key, now),
+      lockedMsLeft: lockedMsLeft(next, key, now),
+      triesLeft: ok ? MAX_FAILS : Math.max(0, MAX_FAILS - lockEntry(next, key).fails),
+    };
+  }
+
+  /** Drop finished locks so the stored object does not grow for ever. */
+  function pruneLocks(locks, now) {
+    var out = {}, t = Number(now);
+    Object.keys(locks || {}).forEach(function (k) {
+      var e = lockEntry(locks, k);
+      if (e.lockedUntil > t || (e.fails && !e.lockedUntil)) out[k] = e;
+    });
+    return out;
+  }
+
+  // ------------------------------------------------------------------ idempotent writes
+  /**
+   * A write carries a requestId, and sending it twice returns the first answer instead of doing
+   * the work again — a manager tapping Save twice on a slow phone must not add two employees.
+   *
+   * The store is a Script Property, so it is kept small: the most recent MAX_REQUESTS and nothing
+   * older than a day. `reply` is the trimmed answer, never a staff list.
+   */
+  function findRequest(seen, id) {
+    var row = seen && id ? seen[id] : null;
+    return row ? row.reply : null;
+  }
+
+  function rememberRequest(seen, id, reply, now) {
+    var out = {};
+    Object.keys(seen || {}).forEach(function (k) { out[k] = seen[k]; });
+    if (id) out[id] = { at: new Date(now).toISOString(), reply: reply };
+    return pruneRequests(out, now);
+  }
+
+  function pruneRequests(seen, now, max) {
+    var keep = Number(max) > 0 ? Number(max) : MAX_REQUESTS;
+    var t = Number(now);
+    var rows = Object.keys(seen || {}).map(function (k) {
+      return { id: k, at: Date.parse(seen[k] && seen[k].at) || 0, row: seen[k] };
+    }).filter(function (r) { return t - r.at < REQUEST_TTL_MS; });
+    rows.sort(function (a, b) { return b.at - a.at; });
+    var out = {};
+    rows.slice(0, keep).forEach(function (r) { out[r.id] = r.row; });
+    return out;
+  }
+
+  // ------------------------------------------------------------------ rate limits
+  /**
+   * Counters with their own freeze, per kind, so guessing at a pairing key or an invite code on a
+   * shop counter stops being worth trying. `state` is the stored object; everything here is pure
+   * and the caller writes the result back.
+   */
+  function rateLimitFor(kind) { return RATE_LIMITS[kind] || RATE_LIMITS.pairing; }
+
+  function rateCheck(state, kind, now) {
+    var e = (state && state[kind]) || {};
+    var until = Number(e.frozenUntil) || 0;
+    return until > Number(now) ? { frozen: true, until: until } : { frozen: false, until: 0 };
+  }
+
+  function rateFail(state, kind, now) {
+    var limit = rateLimitFor(kind);
+    var out = {};
+    Object.keys(state || {}).forEach(function (k) { out[k] = state[k]; });
+    var e = out[kind] || { fails: 0, first: 0, frozenUntil: 0 };
+    var t = Number(now);
+    var fresh = !e.first || t - e.first > limit.windowMs;
+    var fails = fresh ? 1 : (Number(e.fails) || 0) + 1;
+    var frozenUntil = fails >= limit.tries ? t + limit.freezeMs : (Number(e.frozenUntil) || 0);
+    var justFroze = fails >= limit.tries && !(Number(e.frozenUntil) > t);
+    out[kind] = { fails: fails, first: fresh ? t : e.first, frozenUntil: frozenUntil };
+    return { state: out, frozen: frozenUntil > t, until: frozenUntil, justFroze: justFroze, fails: fails };
+  }
+
+  function rateClear(state, kind) {
+    var out = {};
+    Object.keys(state || {}).forEach(function (k) { if (k !== kind) out[k] = state[k]; });
+    return out;
+  }
+
+  // ------------------------------------------------------------------ the POST router
+  /**
+   * What each operation needs before it is allowed to run (docs/M6-PLAN.md §2.2). Keeping it as
+   * data rather than a chain of ifs is what lets one test per row prove the whole matrix.
+   *
+   *   token      a device token is required, and must match an active device
+   *   kinds      which device kinds may call it (null = any)
+   *   auth       {empId, pin} is required and is verified against the Employees sheet
+   *   key        the 8-digit pairing key is required (the ShiftMate admin is present)
+   *   requestId  a write that must be idempotent
+   */
+  var OPS = {
+    health:        { token: false, kinds: null,                      auth: false, key: false, requestId: false },
+    bootstrap:     { token: true,  kinds: ['shop_tablet', 'manager'], auth: false, key: false, requestId: false },
+    events:        { token: true,  kinds: ['shop_tablet'],            auth: false, key: false, requestId: false },
+    connectTablet: { token: false, kinds: null,                      auth: false, key: true,  requestId: true },
+    claimTablet:   { token: false, kinds: null,                      auth: false, key: true,  requestId: true },
+    adminSignIn:   { token: true,  kinds: ['shop_tablet', 'manager'], auth: false, key: true,  requestId: false },
+    managerSignIn: { token: true,  kinds: ['shop_tablet', 'manager'], auth: true,  key: false, requestId: false },
+  };
+
+  function opSpec(op) {
+    return Object.prototype.hasOwnProperty.call(OPS, String(op)) ? OPS[String(op)] : null;
+  }
+
+  /**
+   * Everything that can be decided before touching the Sheet, in a fixed order so each failure has
+   * one cause and one error code. `p` is what the request presented:
+   *   { hasToken, device (the registry row or null), keyOk, hasKey, hasAuth, requestId }
+   *
+   * A revoked device answers REVOKED rather than BAD_TOKEN, so the app can say "ShiftMate removed
+   * this device" instead of "unknown device" — different sentence, different fix.
+   */
+  function authorise(spec, p) {
+    if (!spec) return { ok: false, error: 'BAD_OP' };
+    if (spec.token) {
+      if (!p.hasToken) return { ok: false, error: 'BAD_TOKEN' };
+      if (!p.device) return { ok: false, error: 'BAD_TOKEN' };
+      if (p.device.revokedAt) return { ok: false, error: 'REVOKED' };
+      if (spec.kinds && spec.kinds.indexOf(p.device.kind) < 0) return { ok: false, error: 'WRONG_DEVICE_KIND' };
+    }
+    if (spec.key && !p.keyOk) return { ok: false, error: 'BAD_KEY' };
+    if (spec.auth && !p.hasAuth) return { ok: false, error: 'BAD_PIN' };
+    if (spec.requestId && !p.requestId) return { ok: false, error: 'BAD_REQUEST_ID' };
+    return { ok: true };
   }
 
   // ------------------------------------------------------------------ report decisions
@@ -307,6 +671,22 @@ var SM = (function () {
     shiftCells: shiftCells,
     shiftStatus: shiftStatus, paidHours: paidHours, pinHash: pinHash,
     weeksDue: weeksDue, updateDue: updateDue,
+
+    // --- M6-0 (docs/M6-PLAN.md)
+    STAFF_PIN_LEN: STAFF_PIN_LEN, MANAGER_PIN_LEN: MANAGER_PIN_LEN,
+    MAX_FAILS: MAX_FAILS, LOCK_MS: LOCK_MS, MAX_REQUESTS: MAX_REQUESTS,
+    ALGO_LEGACY: ALGO_LEGACY, ALGO_SALT: ALGO_SALT, RATE_LIMITS: RATE_LIMITS,
+    pinHashFor: pinHashFor, hexDigest: hexDigest, newPinSalt: newPinSalt,
+    newDeviceToken: newDeviceToken, hashToken: hashToken,
+    activeDevices: activeDevices, nextDeviceId: nextDeviceId, findDevice: findDevice,
+    canRegisterTablet: canRegisterTablet, canRegisterManagerDevice: canRegisterManagerDevice,
+    renderDevices: renderDevices,
+    pinRules: pinRules, pinUsable: pinUsable, pinShape: pinShape, verifyPin: verifyPin,
+    isLocked: isLocked, lockedMsLeft: lockedMsLeft, recordFailure: recordFailure,
+    clearFailures: clearFailures, registerAttempt: registerAttempt, pruneLocks: pruneLocks,
+    findRequest: findRequest, rememberRequest: rememberRequest, pruneRequests: pruneRequests,
+    rateCheck: rateCheck, rateFail: rateFail, rateClear: rateClear,
+    OPS: OPS, opSpec: opSpec, authorise: authorise,
   };
 })();
 

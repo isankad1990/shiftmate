@@ -4,7 +4,7 @@
  * Three things live here:
  *   - first-time setup, and "Change connection" later: the link and pairing key are
  *     checked against the real web app before anything is saved;
- *   - manager sign-in: a manager's own PIN, or the owner's 8-digit pairing key;
+ *   - manager sign-in: a manager's own PIN, or the ShiftMate admin's 8-digit pairing key;
  *   - the manager panel: what this tablet is doing, and the four buttons.
  *
  * Deliberately no link to the Google Sheet: tapping one would open Chrome and break out
@@ -28,7 +28,9 @@ var SMManager = (function () {
     showResult('setup-result', null);
 
     $('setup-url').value = options.conn ? options.conn.url : '';
-    $('setup-key').value = options.conn ? options.conn.key : '';
+    // Always empty: the pairing key is not kept on this tablet, so it is typed again every time
+    // (docs/M6-PLAN.md "Change A"). Pre-filling it would mean we had stored it.
+    $('setup-key').value = '';
     $('setup-device').value = (options.conn && options.conn.device) || 'Shop tablet';
     setKeyVisible(false);
     markBad('setup-url', false);
@@ -53,36 +55,45 @@ var SMManager = (function () {
     box.textContent = message;
   }
 
-  /** Save and test: both checks must pass, and only then is anything written. */
+  /**
+   * Connect this tablet as the shop's one shop tablet.
+   *
+   * The pairing key is typed here, sent once, and never written to IndexedDB: what is saved is the
+   * device token the server issues in exchange (docs/M6-PLAN.md "Change A"). The field is cleared
+   * as soon as the reply is in, so the key does not even sit in the DOM afterwards.
+   *
+   * Nothing is saved unless the server really issued a token and then answered with a staff list,
+   * which is the same promise as before — a link that answers but holds no staff is not a working
+   * connection.
+   */
   function saveAndTest() {
     if (busy) return Promise.resolve();
     var conn = {
       url: $('setup-url').value.trim(),
-      key: $('setup-key').value.trim(),
       device: $('setup-device').value.trim() || 'Shop tablet',
     };
+    var key = $('setup-key').value.trim();
     markBad('setup-url', false);
     markBad('setup-key', false);
     showResult('setup-result', 'busy', 'Checking the link and the key…');
     busy = true;
     $('setup-save').disabled = true;
 
-    return SMSync.testConnection(conn).then(function (tested) {
-      if (!tested.ok) {
-        markBad('setup-url', !SMState.looksLikeWebAppUrl(conn.url));
-        markBad('setup-key', !SMState.looksLikePairingKey(conn.key) || /pairing key/i.test(tested.error));
-        showResult('setup-result', 'bad', tested.error);
+    return SMSync.connect(conn, key).then(function (result) {
+      $('setup-key').value = '';                        // the key has done its one job
+      if (!result.ok) {
+        markBad('setup-url', result.field === 'url');
+        markBad('setup-key', result.field === 'key' || /pairing key/i.test(result.error || ''));
+        showResult('setup-result', 'bad', connectError(result));
         return null;
       }
-      return SMSync.saveConnection(conn, tested).then(function () {
-        var staff = (tested.data.employees || []).length;
-        showResult('setup-result', 'ok', 'Connected to ' + (tested.data.shopName || 'the Sheet') +
-          ' · ' + staff + ' ' + (staff === 1 ? 'person' : 'people') + ' on the staff list.');
-        SMSync.start();
-        SMSync.heartbeat();
-        return SMUi.reload().then(function () {
-          setTimeout(function () { if (SMUi.view.screen === 'setup') SMUi.goHome(); }, 1500);
-        });
+      var staff = (result.data.employees || []).length;
+      showResult('setup-result', 'ok', 'Connected to ' + (result.data.shopName || 'the Sheet') +
+        ' · ' + staff + ' ' + (staff === 1 ? 'person' : 'people') + ' on the staff list.');
+      SMSync.start();
+      SMSync.heartbeat();
+      return SMUi.reload().then(function () {
+        setTimeout(function () { if (SMUi.view.screen === 'setup') SMUi.goHome(); }, 1500);
       });
     }).catch(function (err) {
       showResult('setup-result', 'bad', SMSync.friendlyError(err));
@@ -90,6 +101,25 @@ var SMManager = (function () {
       busy = false;
       $('setup-save').disabled = false;
     });
+  }
+
+  /**
+   * A refusal, in words the person holding the tablet can act on. "This shop already has a shop
+   * tablet" is the one that needs more than a sentence: it names the tablet holding the slot and
+   * what it still has waiting, because that is what decides whether replacing it loses anything.
+   */
+  function connectError(result) {
+    if (result.existing) {
+      var e = result.existing;
+      var waiting = Number(e.pending) || 0;
+      return 'This shop already has a shop tablet — "' + (e.name || 'Shop tablet') + '"' +
+        (e.lastSeenAt ? ', last heard from ' + SMState.fmtAgo(e.lastSeenAt, new Date()) : '') + '. ' +
+        (waiting
+          ? 'It still has ' + waiting + ' ' + (waiting === 1 ? 'entry' : 'entries') + ' waiting to send. '
+          : '') +
+        'ShiftMate must replace it before this tablet can take over.';
+    }
+    return result.error;
   }
 
   // ------------------------------------------------------------------ manager sign-in
@@ -172,6 +202,11 @@ var SMManager = (function () {
     row(list, 'Staff list updated', sync.lastBootstrapAt
       ? SMState.fmtAgo(sync.lastBootstrapAt, now) : 'Not yet');
     row(list, 'Device name', (data.device || '') || '—');
+    row(list, 'This device is', data.deviceKind === 'manager' ? 'A manager device' : 'The shop tablet');
+    // a tablet upgraded from 1.0.x until it has traded its saved key for a token (§2.7)
+    row(list, 'Connected as', data.conn && data.conn.token
+      ? 'ShiftMate device ' + (data.conn.deviceId || '?')
+      : 'Older setup — will register itself', data.conn && data.conn.token ? 'good' : 'warn');
     row(list, 'App version', APP_VERSION);
 
     // a wrong tablet clock writes wrong times and nothing else would catch it

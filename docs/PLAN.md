@@ -79,7 +79,26 @@ Work one milestone at a time. At the end of each: run the tests, summarise what 
 - **Done when:** 41 backend tests, 94 app unit tests and the Playwright suite pass (they do), and the
   emulator run is repeated from §4.8 — including a quiet half hour that must produce heartbeats.
 
-## M6 — Hand-over prep
+## M6 — trial, roles, devices and licensing
+
+The whole plan is `docs/M6-PLAN.md` (approved 30 Dec 2026). Order: **M6-0** auth spine → **M6a** trial
+lock → **M6b** staff management in the app → **M6c** time corrections in the app → **M6d** devices and
+licensing → **M6e** hand-over. One milestone at a time.
+
+### M6-0 — the auth spine (code, done; `APP_VERSION 1.1.0-rc1`)
+- Every operation is a POST with the device token in the body: `health`, `bootstrap`, `events`,
+  `connectTablet`, `claimTablet`, `adminSignIn`, `managerSignIn` (`docs/API.md`). No secret in a URL.
+- Server-issued 256-bit device tokens, stored only as a peppered hash; **one active shop tablet per
+  shop**, enforced by the server; a **Devices** tab as a rendered view of the registry.
+- Manager PINs verified in Apps Script on every request, with the 3-strikes / 1-minute lockout mirrored
+  from `app/js/pin.js`; `requestId` makes writes idempotent; wrong pairing keys are rate-limited.
+- `PIN_SALT` replaces the pairing key as the `pinHash` salt, so **no device stores the key**, and
+  `Change pairing key…` rotates both.
+- A 1.0.x tablet keeps working (legacy GET + key-signed POST) and claims its own registration.
+- **Done when:** 71 backend tests, 111 app unit tests and 77 Playwright tests pass (they do), and the
+  emulator run is repeated from `docs/DEPLOY.md` §4.8.
+
+## M6-hand-over — the real tablet (unchanged from the original M6 list)
 - Real Galaxy Tab A11+: battery protection Maximum, app pinning, screen timeout, landscape lock.
 - **Screen timeout / stay awake.** Chrome freezes a page's timers while the screen is asleep, so a sleeping
   tablet sends no heartbeat and the Sheet will call it offline. Decide one of: screen timeout set to the

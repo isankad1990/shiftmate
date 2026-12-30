@@ -40,10 +40,17 @@ amber (on break / no break) `#B45309` bg `#FEF3C7`, red (offline / problems) `#B
 
 ## 5. Manager (new — not in the mock-ups; keep it plain)
 - Opened by the **Manager** button → the managers (`manager: true`) to choose from, then that manager's own
-  4-digit PIN. A **Use pairing key** link takes the owner's 8 digits instead, at any time — that is the way in
-  when nobody is marked as a manager. Both go through the same 3-strikes / 1-minute lockout as staff.
+  **6-digit** PIN (4 digits for a manager whose PIN predates M6, until `MANAGER_PIN_STRICT` is turned on;
+  `bootstrap` reports the length per employee so the keypad submits on the right digit). A **Use pairing
+  key** link takes the ShiftMate admin's 8 digits instead, at any time — that is the way in when nobody is
+  marked as a manager. Both go through the same 3-strikes / 1-minute lockout as staff. Since M6-0 the
+  pairing key is checked by the **server** and is never stored on the tablet, so that door needs Wi-Fi;
+  a manager's own PIN still opens the panel offline.
 - **First-time setup** (no connection saved yet): the app opens straight to this screen. Fields: Web app link,
-  Pairing key, Device name → **Save and test** (calls health check + bootstrap). Show ✅/❌ with the error text.
+  Pairing key, Device name → **Save and test**, which connects this device as the shop's one shop tablet and
+  then reads the staff list. Show ✅/❌ with the error text. The key is used once and is not saved; the field
+  is cleared as soon as the reply arrives. A second shop tablet is refused by the server, naming the one that
+  holds the slot and how much it still has waiting.
 - Afterwards: connection status, last sync, waiting count, oldest waiting, storage protected yes/no, app version,
   **Sync now**, **Refresh staff list**, **Change connection**, **Allow notifications**, a clock-drift warning and a
   notice for anyone who never clocked out on an earlier day. Closes itself after 60 s idle.
