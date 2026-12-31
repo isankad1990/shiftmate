@@ -54,7 +54,7 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
 - Backend logic tests: `node --test backend/test/*.test.js`  (82 tests, all must pass)
 - App unit tests: `node --test tests/*.test.js`  (111 tests)
 - Report formula check (optional, needs LibreOffice recalc script): `RECALC_PY=/path/recalc.py python3 backend/test/validate_report_xlsx.py`
-- App end-to-end tests: `npx playwright test` (Chromium, one worker) against the fake Apps Script in
+- App end-to-end tests: `npx playwright test` (81 tests, Chromium, one worker) against the fake Apps Script in
   `tests/e2e/fake-apps-script.js`, which mimics Apps Script's 302 redirect + CORS header and runs the real
   `backend/Logic.gs`. Put new tests in `tests/`.
 - Local run: `python3 -m http.server 8800 -d app` and open http://localhost:8800 (localhost is a secure context).
@@ -105,6 +105,12 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
   already in that state. The offline alert ignores stale blank-id rows - it would have sent one false
   "tablet is offline" email per frozen row. The **Devices** tab is now rewritten on every heartbeat, so
   Last seen and App version are live rather than menu-refreshed. See `docs/DEPLOY.md` §5a.
+- **M6-0 verified on the real backend (v7) and 1.1.0-rc1 on Netlify (31 Dec 2026):** the rc3 emulator
+  tablet upgraded and migrated cleanly - panel shows *The shop tablet* / *ShiftMate device D1*, Devices
+  holds D1 only with Pre-token empty, and a staff PIN checked offline against the new salt.
+- **1.1.0-rc2:** the manager panel's "This tablet" card overflowed at 1280x800 (the App version row sat
+  outside it). The card now fits its rows and scrolls inside itself if a later milestone adds more;
+  `tests/e2e/panel-fit.spec.js` pins it at that size and on a phone.
 - **Next:** Isanka repastes `Logic.gs` + `Code.gs` (and `Report.gs` if it changed), deploys a new version,
   runs **ShiftMate › Set up / repair** (it adds the Devices tab, the two Tablet status columns, `PIN_SALT`
   and the pepper), re-drops `app/` on Netlify, then repeats `docs/DEPLOY.md` §3a/§3c and §4.8 — including

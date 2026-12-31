@@ -298,17 +298,38 @@ h1, h2 { margin: 0; font-family: var(--display); }
   font-size: 18px; font-weight: 600; color: var(--teal-dark); text-decoration: underline;
 }
 
-/* ------------------------------------------------------------------ manager panel */
+/* ------------------------------------------------------------------ manager panel
+ *
+ * The panel is one screen tall and never scrolls as a page: `.screen` is absolutely positioned,
+ * so anything taller than the viewport has to be handled inside the panel. The card used to take
+ * its height from the row (flex `stretch`) with no overflow rule, so a card with more rows than
+ * fit simply drew them past its own white background — which is what the App version row did on
+ * the emulator once M6-0 added "This device is" and "Connected as" (Isanka, 31 Dec 2026).
+ *
+ * Two things fix it, and the second is the one that keeps fixing it:
+ *   - the rows are tighter, so eleven of them (twelve, with M6a's Trial row) fit at 1280x800
+ *     with no scrolling at all;
+ *   - the list scrolls INSIDE the card, under the heading, so however many rows a later
+ *     milestone adds, the last one can never be drawn outside the card.
+ */
 .manager-main { flex: 1; display: flex; gap: 28px; padding: 32px 40px; min-height: 0; }
-.manager-main > .card { flex: 1.1; }
-.manager-side { flex: 1; display: flex; flex-direction: column; gap: 16px; min-width: 0; }
-.status-list { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 0; }
+/* min-height:0 lets the card be shorter than its content; overflow:hidden keeps the rounded
+   corners clipping it, and the list below is what actually scrolls */
+.manager-main > .card { flex: 1.1; min-height: 0; overflow: hidden; }
+.manager-side { flex: 1; display: flex; flex-direction: column; gap: 16px; min-width: 0;
+                min-height: 0; overflow-y: auto; }
+/* align-content:start matters: a grid with a definite height stretches its auto rows to fill it
+   (align-content:normal behaves as stretch), so without this the rows silently grow to hide any
+   spare room - and shrinking a row would change nothing at all. */
+.status-list { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 0;
+               align-content: start; flex: 1; min-height: 0; overflow-y: auto; }
 .status-list dt {
-  padding: 14px 0; border-bottom: 1px solid var(--line-2); font-size: 17px; color: var(--muted);
+  padding: 10px 0; border-bottom: 1px solid var(--line-2); font-size: 17px; color: var(--muted);
+  line-height: 1.3;
 }
 .status-list dd {
-  margin: 0; padding: 14px 0; border-bottom: 1px solid var(--line-2);
-  font-size: 18px; font-weight: 600; text-align: right;
+  margin: 0; padding: 10px 0; border-bottom: 1px solid var(--line-2);
+  font-size: 18px; font-weight: 600; text-align: right; line-height: 1.3;
 }
 .status-list dd.is-good { color: var(--teal-dark); }
 .status-list dd.is-warn { color: var(--amber-dark); }
@@ -322,3 +343,18 @@ h1, h2 { margin: 0; font-family: var(--display); }
 
 .manager-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .manager-actions .outline-btn { height: 72px; font-size: 19px; }
+
+/* ------------------------------------------------------------------ a manager device
+ *
+ * The same manager screens on a phone (M6d). Two columns side by side is a tablet layout; narrow,
+ * they stack and the panel itself scrolls, so a card is never squeezed and never clipped. The
+ * inner scrolling is turned off here on purpose: a scroller inside a scroller on a phone is a way
+ * to lose half a list without knowing it.
+ */
+@media (max-width: 900px) {
+  .manager-main { flex-direction: column; overflow-y: auto; padding: 20px; gap: 20px; }
+  .manager-main > .card,
+  .manager-side { flex: none; min-height: auto; overflow: visible; }
+  .status-list { flex: none; min-height: auto; overflow: visible; }
+  .manager-actions { grid-template-columns: 1fr; }
+}

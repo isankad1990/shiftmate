@@ -56,4 +56,7 @@ amber (on break / no break) `#B45309` bg `#FEF3C7`, red (offline / problems) `#B
   notice for anyone who never clocked out on an earlier day. Closes itself after 60 s idle.
 - **No link to the Google Sheet** — tapping one would open Chrome and break out of Android app pinning. Plain text
   instead: "Staff, PINs and times are edited in the ShiftMate Google Sheet." (see `docs/DECISIONS.md`).
+- The **This tablet** card fits its rows at 1280x800 and scrolls inside itself (under the heading) if a
+  release ever adds more than fit; on a phone-sized manager device the two columns stack and the panel
+  scrolls instead. `tests/e2e/panel-fit.spec.js` holds it to that.
 - Request notification permission here (helps Chrome grant persistent storage); no notifications are sent.

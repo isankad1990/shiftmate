@@ -501,6 +501,34 @@ Found by Isanka with backend v6 deployed and the tablet still on `1.0.0-rc3`.
   on every render, and the tab's own note now says the tab is live.
 
 
+## The manager card that did not fit (M6-0, 1.1.0-rc2, 31 Dec 2026)
+
+- **The "This tablet" card scrolls inside itself, under its heading.** *(Isanka, M6-0 — found on the
+  emulator at 1280x800.)* `.screen` is absolutely positioned, so the panel is exactly one screen
+  tall and nothing scrolls as a page. The card took its height from the flex row (`stretch`) and
+  had no overflow rule, so once M6-0 added "This device is" and "Connected as" the App version row
+  was simply drawn past the bottom of its own white background. The list is now the scroller, which
+  is the part that keeps being true: M6a adds a Trial row, M6b will want more, and none of them can
+  put a row outside the card.
+- **The rows were also tightened, so nothing has to scroll at 1280x800.** 10 px of padding and
+  `line-height: 1.3` fit all eleven rows with room for a twelfth. Scrolling is the guarantee;
+  fitting is the experience, and a kiosk tablet should not ask anyone to scroll to read a status.
+- **`align-content: start` on the status list, or shrinking a row changes nothing.** A grid with a
+  definite height stretches its auto rows to fill it — `align-content`'s initial `normal` behaves as
+  `stretch` — so every row was exactly as tall as the space available and the first attempt at
+  tightening them had literally no effect. Measured, not guessed: a probe printed 49.8 px rows
+  before and 44.4 px after.
+- **The fit test measures the rows' own extent, not `scrollHeight`.** `scrollHeight` is defined as
+  the greater of the content height and the *client* height, so on a list that fits it reports the
+  box back and proves nothing. `tests/e2e/panel-fit.spec.js` compares the last row's bottom with the
+  card's content box at 1280x800, asserts there is room for one more row, and — with ten rows added
+  at runtime — asserts the list scrolls rather than spilling. All three fail against the old CSS,
+  which is how they were checked.
+- **A phone-sized manager device stacks the two columns and scrolls the panel**, with the inner
+  scrolling turned off: a scroller inside a scroller on a phone is how half a list goes missing
+  without anyone noticing.
+
+
 ## Code and tests
 
 - **Plain scripts with a `module.exports` footer, like `Logic.gs`** — no framework, no build step,

@@ -99,7 +99,9 @@ licensing → **M6e** hand-over. One milestone at a time.
   a pre-M6 tablet wrote, deletes the stale blank-id row when both exist, and *Set up / repair* heals a
   Sheet already in that state; the offline alert ignores stale rows; the Devices tab is rewritten on
   every heartbeat. `docs/DEPLOY.md` §5a.
-- **Done when:** 82 backend tests, 111 app unit tests and 77 Playwright tests pass (they do), and the
+- `1.1.0-rc2`: the manager panel's "This tablet" card fits its rows at 1280x800 and scrolls inside
+  itself beyond that, with `tests/e2e/panel-fit.spec.js` holding it at the tablet's own size.
+- **Done when:** 82 backend tests, 111 app unit tests and 81 Playwright tests pass (they do), and the
   emulator run is repeated from `docs/DEPLOY.md` §4.8.
 
 ## M6-hand-over — the real tablet (unchanged from the original M6 list)
