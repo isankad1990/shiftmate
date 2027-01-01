@@ -104,6 +104,26 @@ licensing → **M6e** hand-over. One milestone at a time.
 - **Done when:** 82 backend tests, 111 app unit tests and 81 Playwright tests pass (they do), and the
   emulator run is repeated from `docs/DEPLOY.md` §4.8.
 
+### M6a — the trial lock (code, done; `APP_VERSION 1.2.0-rc1`)
+- `TRIAL_END` script property, a shop-local date set only from **ShiftMate › Set trial end date…**
+  (and removed by **Clear trial (licensed)**). No property = no limit. The trial runs to the END of
+  that day in shop time, computed once in `SM.shopInstant`.
+- `bootstrap` carries `trial` (endDate, endsAt, daysLeft, locked, lastWeek, contact). Two new
+  Settings rows hold the ShiftMate contact a locked screen shows.
+- Taps are judged by their OWN time: made before the end date, stored however late they sync; made
+  after it, returned in `deferred` and held on the tablet - not deleted, not retried - until a
+  bootstrap says the shop is unlocked, then sent with their original times.
+- A locked tablet shows the lock screen instead of Home; the Manager door stays open, read-only, with
+  Sync now enabled. Managers see the date and the days left; staff see nothing until it locks.
+- **48-hour offline grace** (§3.4a): out of touch with the Sheet for more than ten minutes, the
+  tablet keeps recording past the end date and warns managers. The server stays authoritative.
+- The weekly report, the updated report and the offline alert are untouched - pinned by a test that
+  reads the source of `tick` and friends.
+- Also: the sign-in screen's subtitle is the shop name, and "Use pairing key" is now
+  **ShiftMate admin**.
+- **Done when:** 92 backend tests, 120 app unit tests and 92 Playwright tests pass (they do), and the
+  trial is exercised on the emulator.
+
 ## M6-hand-over — the real tablet (unchanged from the original M6 list)
 - Real Galaxy Tab A11+: battery protection Maximum, app pinning, screen timeout, landscape lock.
 - **Screen timeout / stay awake.** Chrome freezes a page's timers while the screen is asleep, so a sleeping

@@ -1061,3 +1061,113 @@ test('the offline alert: quiet for less than the window, manager devices, and on
   deepEq(SM.offlineAlertRows(rows, now, 4), []);
   deepEq(SM.offlineAlertRows(rows, now, 0.25), [2, 3]);
 });
+
+// ================================================================= M6a: the trial lock
+// docs/M6-PLAN.md §3. No TRIAL_END property means no limit, and the trial runs to the END of its
+// last day in shop time - so "ends on the 29th" means the 29th is a working day.
+
+const endOf = (key) => SM.trialStatus(key, nz(1, '12:00')).endsAt.toISOString();
+
+test('the trial ends at 23:59:59.999 shop time on its last day, daylight saving and all', () => {
+  // NZDT (+13) in January, NZST (+12) in June, and both daylight-saving change days
+  assert.strictEqual(endOf('2027-01-29'), '2027-01-29T10:59:59.999Z');
+  assert.strictEqual(endOf('2027-06-30'), '2027-06-30T11:59:59.999Z');
+  assert.strictEqual(endOf('2027-04-04'), '2027-04-04T11:59:59.999Z');   // clocks go back that day
+  assert.strictEqual(endOf('2027-09-26'), '2027-09-26T10:59:59.999Z');   // and forward that day
+});
+
+test('no trial date means no limit, whatever is typed', () => {
+  ['', null, undefined, 'soon', '2027-1-9', '29/01/2027', '2027-01-32x'].forEach((bad) => {
+    const st = SM.trialStatus(bad, nz(1, '12:00'));
+    deepEq(st, { endDate: null, endsAt: null, daysLeft: null, locked: false, lastWeek: false }, String(bad));
+  });
+});
+
+test('the last day is usable to its final millisecond, and locked one millisecond later', () => {
+  const endsAt = Date.parse('2027-01-29T10:59:59.999Z');
+  assert.strictEqual(SM.trialStatus('2027-01-29', new Date(endsAt - 1)).locked, false);
+  assert.strictEqual(SM.trialStatus('2027-01-29', new Date(endsAt)).locked, false,
+    'the instant itself is still inside the trial');
+  assert.strictEqual(SM.trialStatus('2027-01-29', new Date(endsAt + 1)).locked, true);
+});
+
+test('daysLeft counts shop days, is 0 on the last day, and goes negative after', () => {
+  const on = (iso) => SM.trialStatus('2027-01-29', new Date(iso));
+  assert.strictEqual(on('2027-01-17T03:00:00Z').daysLeft, 12);
+  assert.strictEqual(on('2027-01-28T10:00:00Z').daysLeft, 1, 'the 29th in shop time is tomorrow');
+  assert.strictEqual(on('2027-01-29T00:00:00Z').daysLeft, 0, 'the last day');
+  assert.strictEqual(on('2027-01-30T00:00:00Z').daysLeft, -1);
+  // the SHOP day is what counts, not UTC. 11:30 UTC on the 28th is already half past midnight on
+  // the 29th in Auckland, so the countdown has reached the last day while it is still the 28th in
+  // London - which is exactly the confusion the shop-local rule exists to remove.
+  assert.strictEqual(on('2027-01-28T11:30:00Z').daysLeft, 0);
+  assert.strictEqual(on('2027-01-28T10:59:00Z').daysLeft, 1);
+});
+
+test('lastWeek turns the manager reminder on for the final seven days, and stays on after', () => {
+  const on = (iso) => SM.trialStatus('2027-01-29', new Date(iso));
+  assert.strictEqual(on('2027-01-21T03:00:00Z').lastWeek, false, '8 days out: nothing is said');
+  assert.strictEqual(on('2027-01-22T03:00:00Z').lastWeek, true, '7 days out');
+  assert.strictEqual(on('2027-01-29T03:00:00Z').lastWeek, true);
+  assert.strictEqual(on('2027-02-05T03:00:00Z').lastWeek, true, 'and once it has ended');
+});
+
+// ------------------------------------------------------------------ which taps are stored
+test('a tap made before the trial ended is stored however late it arrives', () => {
+  const endsAt = SM.trialStatus('2027-01-29', nz(1, '12:00')).endsAt;
+  // the shop closed at 5 pm on the last day; this tap syncs a week later
+  assert.strictEqual(SM.tapAllowed('2027-01-29T04:00:00.000Z', endsAt), true);
+  assert.strictEqual(SM.tapAllowed('2027-01-29T10:59:59.999Z', endsAt), true, 'the last millisecond');
+  assert.strictEqual(SM.tapAllowed('2027-01-29T11:00:00.000Z', endsAt), false, 'one past it');
+  assert.strictEqual(SM.tapAllowed('2027-02-03T20:00:00.000Z', endsAt), false);
+});
+
+test('a licensed shop stores every tap, and an unreadable time is not the trial\'s problem', () => {
+  assert.strictEqual(SM.tapAllowed('2027-02-03T20:00:00.000Z', null), true);
+  const endsAt = SM.trialStatus('2027-01-29', nz(1, '12:00')).endsAt;
+  assert.strictEqual(SM.tapAllowed('not a time', endsAt), true, 'the dedupe and ACTIONS deal with it');
+  assert.strictEqual(SM.tapAllowed(new Date('2027-01-29T04:00:00Z'), endsAt), true, 'a Date works too');
+});
+
+// ------------------------------------------------------------------ what the router refuses
+test('a manager write is refused once the trial has ended; reads and admin work go through', () => {
+  const ended = { locked: true };
+  const running = { locked: false };
+  // only an op marked as a manager write is blocked
+  assert.strictEqual(SM.trialBlocks({ trialWrite: true }, ended), true);
+  assert.strictEqual(SM.trialBlocks({ trialWrite: true }, running), false);
+  assert.strictEqual(SM.trialBlocks({}, ended), false);
+  assert.strictEqual(SM.trialBlocks(null, ended), false);
+  assert.strictEqual(SM.trialBlocks({ trialWrite: true }, null), false);
+
+  // and none of M6-0's own operations is a manager write, so a locked shop can still sync taps
+  // from before the end date, sign a manager in to press Sync now, and let the admin connect a
+  // device or extend the trial from the tablet
+  Object.keys(SM.OPS).forEach((op) => {
+    assert.ok(!SM.trialBlocks(SM.OPS[op], ended), `${op} must not be blocked by the trial`);
+  });
+});
+
+// ------------------------------------------------------------------ the report keeps running
+test('nothing in the weekly report path knows about the trial', () => {
+  // The one thing the lock must not touch: unsent payroll is the client's whether or not they have
+  // paid. Rather than trust that, read the source - the same trick as tests/sw.test.js.
+  const src = fs.readFileSync(path.join(__dirname, '..', 'Code.gs'), 'utf8');
+  const fn = (name) => {
+    const start = src.indexOf(`function ${name}(`);
+    assert.ok(start >= 0, `${name} exists`);
+    const end = src.indexOf('\n}', start);
+    return src.slice(start, end);
+  };
+  ['tick', 'weeklyReports_', 'updatedReports_', 'sendReport_', 'tabletCheck_'].forEach((name) => {
+    const body = fn(name);
+    assert.ok(!/TRIAL_END|trial_\(|trialPayload_|trialStatus|trialBlocks/.test(body),
+      `${name} must not consult the trial: a locked shop still gets its weekly report`);
+  });
+});
+
+test('weeksDue and updateDue do not take a trial at all', () => {
+  // they are pure and take (now, sent, hour) - there is nowhere for a trial to get in
+  assert.strictEqual(SM.weeksDue.length, 3);
+  assert.strictEqual(SM.updateDue.length, 4);
+});

@@ -158,6 +158,32 @@
   </div>
 </section>
 
+<!-- ============================================================ trial ended (M6a) -->
+<section id="screen-locked" class="screen" hidden>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">
+        <svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>
+      </div>
+      <div><div class="brand-name">ShiftMate</div><div class="brand-sub" id="locked-shop">Time clock</div></div>
+    </div>
+    <div class="topbar-right">
+      <button type="button" class="light-btn" id="locked-manager">Manager</button>
+    </div>
+  </header>
+  <main class="locked-main">
+    <section class="locked-card">
+      <div class="dialog-icon">
+        <svg aria-hidden="true" width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#B91C1C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>
+      </div>
+      <h1>Trial ended</h1>
+      <p id="locked-body"></p>
+      <div class="locked-contact" id="locked-contact"></div>
+      <p class="muted small" id="locked-waiting"></p>
+    </section>
+  </main>
+</section>
+
 <!-- ============================================================ first-time setup / change connection -->
 <section id="screen-setup" class="screen" hidden>
   <header class="topbar">
@@ -213,7 +239,7 @@
       <div class="brand-mark">
         <svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>
       </div>
-      <div><div class="brand-name">Manager</div><div class="brand-sub">ShiftMate</div></div>
+      <div><div class="brand-name">Manager</div><div class="brand-sub" id="signin-shop">ShiftMate</div></div>
     </div>
     <div class="topbar-right">
       <button type="button" class="ghost-btn" id="signin-close">Close</button>
@@ -223,9 +249,9 @@
     <div class="home-head"><h1>Who is signing in?</h1></div>
     <div class="staff-grid" id="manager-grid"></div>
     <p class="muted" id="manager-none" hidden>
-      No one in the Google Sheet is marked as a manager. Use the pairing key instead.
+      No one is marked as a manager yet. Use ShiftMate admin instead.
     </p>
-    <button type="button" class="link-btn" id="use-pairing-key">Use pairing key</button>
+    <button type="button" class="link-btn" id="use-pairing-key">ShiftMate admin</button>
   </main>
 </section>
 
@@ -250,6 +276,7 @@
     </section>
 
     <section class="manager-side">
+      <div class="notice notice-warn" id="manager-trial" role="status" hidden></div>
       <div class="notice notice-warn" id="manager-drift" role="status" hidden></div>
       <div class="notice notice-warn" id="manager-open-shifts" role="status" hidden></div>
       <div class="notice notice-bad" id="manager-error" role="status" hidden></div>

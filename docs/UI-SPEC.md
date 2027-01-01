@@ -38,7 +38,23 @@ amber (on break / no break) `#B45309` bg `#FEF3C7`, red (offline / problems) `#B
   "No break" for today.", "Today: In 8:31 am → Out 12:52 pm · 4 h 21 m".
 - Buttons: **Go back** / **Yes, clock out** (records `no_break` then `out`).
 
+## 4a. Trial ended (M6a, `#screen-locked`)
+- Shown **instead of Home** once the shop's trial has passed its end date, so there are no staff
+  tiles to press and no new taps can be recorded. The tablet decides this from the cached `trial`
+  block and its own clock, so it locks with no Wi-Fi — and unlocks itself the moment a bootstrap says
+  the licence is good again.
+- A white card on the usual ground: **Trial ended**, "ShiftMate's trial for <shop> finished on
+  <day>", then the ShiftMate contact email and phone in a red box, then one line promising that times
+  already recorded are safe and saying how many are still to be sent.
+- The **Manager** button stays in the top bar and opens the panel read-only, with **Sync now**
+  enabled: taps from before the end date must still be able to reach the Sheet.
+- During the 48-hour offline grace the tablet is **not** locked — Home is normal and staff notice
+  nothing; only the manager panel says anything (`docs/M6-PLAN.md` §3.4a).
+
 ## 5. Manager (new — not in the mock-ups; keep it plain)
+- The sign-in screen's header subtitle is the **shop name**, as on every other manager screen, and
+  the link to the admin keypad is labelled **ShiftMate admin** (it was "Use pairing key" up to
+  1.1.0-rc2; the id `#use-pairing-key` is unchanged, and so is everything behind it).
 - Opened by the **Manager** button → the managers (`manager: true`) to choose from, then that manager's own
   **6-digit** PIN (4 digits for a manager whose PIN predates M6, until `MANAGER_PIN_STRICT` is turned on;
   `bootstrap` reports the length per employee so the keypad submits on the right digit). A **Use pairing
@@ -51,6 +67,11 @@ amber (on break / no break) `#B45309` bg `#FEF3C7`, red (offline / problems) `#B
   then reads the staff list. Show ✅/❌ with the error text. The key is used once and is not saved; the field
   is cleared as soon as the reply arrives. A second shop tablet is refused by the server, naming the one that
   holds the slot and how much it still has waiting.
+- The panel's status list also carries **Trial** — "12 days left · ends Friday 29 January", amber in
+  the last week and red once it has ended — and **Held for the licence** when the Sheet has deferred
+  taps. Above the list: the trial reminder in the last seven days, the grace warning while the tablet
+  is out of touch past the end date, and the ended notice once it is locked. Staff screens show none
+  of it.
 - Afterwards: connection status, last sync, waiting count, oldest waiting, storage protected yes/no, app version,
   **Sync now**, **Refresh staff list**, **Change connection**, **Allow notifications**, a clock-drift warning and a
   notice for anyone who never clocked out on an earlier day. Closes itself after 60 s idle.

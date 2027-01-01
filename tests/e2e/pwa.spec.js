@@ -60,10 +60,17 @@ async function connect(page) {
   await page.waitForSelector('#screen-home:not([hidden])');
 }
 
-/** Wait until this page is being served by the service worker. */
+/**
+ * Wait until this page is being served by the service worker.
+ *
+ * 40 seconds, not 15: installing a worker and precaching the shell is slow when the whole suite is
+ * running on one worker, and a timeout here used to surface as a random failure in whichever
+ * service-worker test happened to be unlucky (three different ones across three runs while M6a was
+ * being built). Nothing here is waiting for the app to decide something - only for Chromium.
+ */
 const controlled = (page) =>
   expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller),
-    { timeout: 15000 }).toBe(true);
+    { timeout: 40000 }).toBe(true);
 
 /** What the service worker has put away, newest cache only. */
 const cachedUrls = (page) => page.evaluate(async () => {

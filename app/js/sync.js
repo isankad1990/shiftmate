@@ -98,7 +98,8 @@ var SMSync = (function () {
 
   function buildStatus() {
     return Promise.all([SMDb.pendingInfo(), SMDb.getPersisted()]).then(function (r) {
-      return { pending: r[0].pending, oldest: r[0].oldest, persisted: r[1], version: APP_VERSION };
+      return { pending: r[0].pending, held: r[0].held, oldest: r[0].oldest,
+               persisted: r[1], version: APP_VERSION };
     });
   }
 
@@ -113,12 +114,15 @@ var SMSync = (function () {
   function onePass(force) {
     return SMDb.getConn().then(function (conn) {
       if (!conn) return { skipped: 'not set up' };
-      return Promise.all([SMDb.allEvents(), buildStatus()]).then(function (r) {
+      // held taps are left out: the Sheet has already refused them until the licence is sorted
+      return Promise.all([SMDb.sendableEvents(), buildStatus()]).then(function (r) {
         var events = r[0], status = r[1];
         if (!events.length && !force) return { skipped: 'nothing waiting' };
         return postBatch(conn, events, status).then(function (data) {
           if (!data || !data.ok) throw new Error(replyError(data, 'server said no'));
           var accepted = data.accepted || [];
+          // taps the trial does not cover: keep them, stop offering them (docs/M6-PLAN.md §3.4)
+          var deferred = data.deferred || [];
           var isAccepted = {};
           accepted.forEach(function (id) { isAccepted[id] = true; });
           var confirmed = events.filter(function (ev) { return isAccepted[ev.event_id]; });
@@ -126,8 +130,12 @@ var SMSync = (function () {
           // between leaving the outbox and the next bootstrap
           return SMDb.addToToday(confirmed)
             .then(function () { return SMDb.deleteEvents(accepted); })
+            .then(function () { return SMDb.holdEvents(deferred); })
             .then(function () { return SMDb.setSync({ lastSyncAt: new Date().toISOString(), lastError: null }); })
-            .then(function () { return { ok: true, accepted: accepted.length, inserted: data.inserted || 0 }; });
+            .then(function () {
+              return { ok: true, accepted: accepted.length, deferred: deferred.length,
+                       inserted: data.inserted || 0 };
+            });
         });
       });
     }).catch(function (err) {
@@ -149,8 +157,10 @@ var SMSync = (function () {
     return onePass(force).then(function (result) {
       emit({ reason: reason, result: result });
       if (result && result.ok && depth < MAX_CHAIN) {
+        // `sendable`, not `pending`: a held tap is not waiting for us, and chaining on it would
+        // spin the follow-up sync for as long as the trial stayed over
         return SMDb.pendingInfo()
-          .then(function (p) { return p.pending > 0 ? chain(reason + '+again', false, depth + 1) : result; })
+          .then(function (p) { return p.sendable > 0 ? chain(reason + '+again', false, depth + 1) : result; })
           .catch(function () { return result; });
       }
       return result;
@@ -313,7 +323,13 @@ var SMSync = (function () {
   }
 
   function applyBootstrap(data, startedAt, finishedAt) {
-    return SMDb.setBootstrap(data, startedAt).then(function () {
+    // the licence is good again (extended, or bought): free the held taps and send them now, rather
+    // than leaving a shop that has just paid watching them sit there until the next 30-second tick
+    var release = (!data.trial || !data.trial.locked) ? SMDb.releaseHeld() : Promise.resolve(0);
+    return release.then(function (freed) {
+      if (freed) setTimeout(function () { syncNow('released'); }, 0);
+      return SMDb.setBootstrap(data, startedAt);
+    }).then(function () {
       return SMDb.setSync({
         lastBootstrapAt: new Date().toISOString(),
         serverTime: data.serverTime || null,

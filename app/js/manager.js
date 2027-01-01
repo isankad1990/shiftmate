@@ -155,6 +155,7 @@ var SMManager = (function () {
       grid.appendChild(tile);
     });
 
+    text('signin-shop', SMUi.data.shopName || 'ShiftMate');
     $('manager-none').hidden = managers.length > 0;
     SMUi.show('manager-signin');
   }
@@ -193,6 +194,9 @@ var SMManager = (function () {
       ? SMState.fmtTime(new Date(sync.lastSyncAt)) + ' · ' + SMState.fmtAgo(sync.lastSyncAt, now)
       : 'Not synced yet', sync.lastSyncAt ? null : 'warn');
     row(list, 'Waiting to send', String(data.pending), data.pending ? 'warn' : 'good');
+    if (data.held) {
+      row(list, 'Held for the licence', String(data.held), 'warn');
+    }
     row(list, 'Oldest waiting', data.oldest
       ? SMState.fmtTime(new Date(data.oldest)) + ' · ' + SMState.fmtAgo(data.oldest, now)
       : '—');
@@ -207,6 +211,14 @@ var SMManager = (function () {
     row(list, 'Connected as', data.conn && data.conn.token
       ? 'ShiftMate device ' + (data.conn.deviceId || '?')
       : 'Older setup — will register itself', data.conn && data.conn.token ? 'good' : 'warn');
+    // managers see the date and the days left, not just a countdown (docs/M6-PLAN.md §14.2);
+    // staff never see any of this
+    var trial = data.trial || {};
+    if (trial.endDate) {
+      row(list, 'Trial',
+        SMState.trialDaysLabel(trial) + ' · ends ' + SMState.trialEndLabel(trial),
+        trial.locked ? 'bad' : trial.lastWeek ? 'warn' : null);
+    }
     row(list, 'App version', APP_VERSION);
 
     // a wrong tablet clock writes wrong times and nothing else would catch it
@@ -220,6 +232,8 @@ var SMManager = (function () {
     } else {
       drift.hidden = true;
     }
+
+    renderTrialNotice(trial);
 
     // shifts from an earlier day that were never clocked out: what the Sheet reports
     // (the last fortnight, complete) plus anything this tablet can still see is open
@@ -250,6 +264,46 @@ var SMManager = (function () {
     } else {
       error.hidden = true;
     }
+  }
+
+  /**
+   * What the manager is told about the trial: nothing until the last week, then a reminder, and
+   * during the 48-hour grace the one message that needs acting on - this tablet is still recording
+   * but cannot reach ShiftMate, and there is a deadline on that (docs/M6-PLAN.md §3.4a).
+   */
+  function renderTrialNotice(trial) {
+    var box = $('manager-trial');
+    if (!trial || !trial.endDate) { box.hidden = true; return; }
+    var contact = trial.contact || {};
+    var who = [contact.email, contact.phone].filter(function (x) { return !!x; }).join(' · ');
+    var ends = SMState.trialEndLabel(trial);
+
+    if (trial.inGrace) {
+      var hours = Math.max(1, Math.round(trial.msOfGraceLeft / 36e5));
+      box.hidden = false;
+      box.className = 'notice notice-warn';
+      box.innerHTML = '<strong>ShiftMate\u2019s trial has ended and this tablet cannot reach ShiftMate.</strong>' +
+        ' It will keep recording times for about ' + hours + ' more ' + (hours === 1 ? 'hour' : 'hours') +
+        ', then stop. Times recorded now are saved here and will be sent once ShiftMate confirms the licence.' +
+        (who ? ' Contact ShiftMate: ' + escapeHtml(who) + '.' : '');
+      return;
+    }
+    if (trial.locked) {
+      box.hidden = false;
+      box.className = 'notice notice-bad';
+      box.innerHTML = '<strong>ShiftMate\u2019s trial ended on ' + escapeHtml(ends) + '.</strong>' +
+        ' Staff cannot clock in or out until it is renewed. Anything already recorded is safe.' +
+        (who ? ' Contact ShiftMate: ' + escapeHtml(who) + '.' : '');
+      return;
+    }
+    if (trial.lastWeek) {
+      box.hidden = false;
+      box.className = 'notice notice-warn';
+      box.innerHTML = '<strong>ShiftMate\u2019s trial ends on ' + escapeHtml(ends) + '.</strong>' +
+        ' Contact ShiftMate to keep using it.' + (who ? ' ' + escapeHtml(who) + '.' : '');
+      return;
+    }
+    box.hidden = true;
   }
 
   function escapeHtml(s) {

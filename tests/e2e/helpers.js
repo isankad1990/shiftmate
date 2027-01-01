@@ -83,8 +83,13 @@ async function connect(page, server, device = 'Shop tablet') {
   await writeConn(page, { url: server.url, device, key: '', token: issued.token,
                           deviceId: issued.deviceId, deviceKind: 'shop_tablet' });
   await page.reload();
-  await page.waitForSelector('#screen-home:not([hidden])');
+  await page.waitForSelector(READY);
 }
+
+// The app is up once it has drawn the screen a staff member would see: Home normally, or the
+// lock screen if the shop's trial has run out (M6a). Waiting for Home alone would hang on a
+// locked shop - and pass only by winning a race with the first bootstrap.
+const READY = '#screen-home:not([hidden]), #screen-locked:not([hidden])';
 
 /**
  * A tablet upgraded from 1.0.x: it has the pairing key it saved then and no token, which is what
@@ -94,7 +99,7 @@ async function connectLegacy(page, server, device = 'Shop tablet') {
   await writeConn(page, { url: server.url, device, key: server.key, token: '',
                           deviceId: '', deviceKind: 'shop_tablet' });
   await page.reload();
-  await page.waitForSelector('#screen-home:not([hidden])');
+  await page.waitForSelector(READY);
 }
 
 async function writeConn(page, conn) {
@@ -230,6 +235,6 @@ const duplicateIds = (server) => {
   return dupes;
 };
 
-module.exports = { SHOTS, STAFF, nzToday, nzAt, nzDayKey, shopDayLabel, sheetRow,
+module.exports = { SHOTS, STAFF, READY, nzToday, nzAt, nzDayKey, shopDayLabel, sheetRow,
                    seededToday, serverEvent, connect, connectLegacy, writeConn, proxyToFake, signIn,
                    pendingCount, seedOutbox, savedConn, bootstrapAt, shot, logFor, duplicateIds };

@@ -38,7 +38,8 @@ Success is `{ "ok": true, "op", "serverTime", "requestId", "data": { … } }`; f
 
 Error codes: `BAD_JSON` · `BAD_OP` · `BAD_TOKEN` · `REVOKED` · `WRONG_DEVICE_KIND` · `BAD_KEY` · `BAD_PIN`
 (+`triesLeft`) · `PIN_LOCKED` (+`lockedForMs`) · `PIN_LENGTH` · `NOT_MANAGER` · `NOT_FOUND` ·
-`SHOP_TABLET_EXISTS` (+`existing`) · `DEVICE_LIMIT` · `FROZEN` (+`until`) · `BAD_REQUEST_ID`.
+`SHOP_TABLET_EXISTS` (+`existing`) · `DEVICE_LIMIT` · `FROZEN` (+`until`) · `BAD_REQUEST_ID` ·
+`TRIAL_ENDED` (+`contact`, +`trial`).
 A request with **no** `op` is the legacy tap batch and keeps the old strings `"bad key"` / `"bad json"`, which is
 what 1.0.x's `friendlyError()` understands.
 
@@ -60,7 +61,44 @@ and each employee also carries `pinLength` (4 or 6 — what the keypad submits o
 (a manager still on a PIN from before M6).
 
 ## POST `{op:'events', token, device, events[], status{}}`
-Exactly the legacy body without the `key`. The reply is `data: { accepted, inserted }`.
+Exactly the legacy body without the `key`. The reply is
+`data: { accepted, deferred, inserted, trial }`.
+
+- `accepted` — ids the Sheet now holds, new **or already stored**. Delete exactly those locally.
+- **`deferred`** — ids the Sheet refused because the tap was made after the trial ended. **Keep them,
+  stop sending them**: do not delete (a deferred tap becomes payroll the day the shop licenses
+  ShiftMate) and do not retry (re-sending every 30 seconds achieves nothing). They are released by a
+  `bootstrap` that reports the shop unlocked. A tap made *before* the end date is accepted however
+  late it syncs, because payroll belongs to the client whether or not they have paid.
+- `status` may also carry `held`, how many of `pending` are waiting on the licence rather than Wi-Fi.
+
+## The trial (M6a)
+`bootstrap` carries a `trial` block; **no `trial` field at all means no limit**, so an older
+deployment can never lock a device by accident:
+```json
+"trial": {
+  "endDate": "2027-01-29",
+  "endsAt": "2027-01-29T10:59:59.999Z",
+  "daysLeft": 12,
+  "locked": false,
+  "lastWeek": false,
+  "contact": { "name": "ShiftMate", "email": "…", "phone": "…" }
+}
+```
+- The trial runs to the **end of `endDate` in shop time** — "ends on the 29th" means the 29th is a
+  working day. The instant is computed once, in `SM.shopInstant`, which is why the tablet is sent
+  `endsAt` rather than being asked to work it out.
+- `contact` comes from the **ShiftMate contact email / phone** rows on the Settings tab, not from
+  Report email(s): the report goes to the ShiftMate admin, the contact is what a stuck shop reads off
+  a locked screen.
+- A **manager write** after `endsAt` answers `TRIAL_ENDED` with `contact`. Reads, the heartbeat and
+  every ShiftMate-admin operation still work, so a locked shop can still press Sync now and the
+  admin can still connect a device or extend the trial.
+- The weekly report, the updated report and the offline alert are **unaffected** by the trial.
+- The tablet locks itself from the cached `endsAt`, with one exception: if it has not reached the
+  Sheet for more than ten minutes it keeps taking taps for **48 hours** past the end date and warns
+  managers (`docs/M6-PLAN.md` §3.4a). Those taps are stamped after `endsAt`, so the Sheet decides
+  afterwards whether they count.
 
 ## GET `?key=<pairingKey>` — health check  *(legacy; also what Set web app link… calls)*
 ```json

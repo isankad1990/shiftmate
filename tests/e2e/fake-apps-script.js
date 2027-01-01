@@ -88,7 +88,20 @@ function start(options) {
     legacyPosts: true,
     lastOp: null,
     ops: [],
+    // M6a: the trial. null = no limit, which is the licensed state and the default here.
+    trialEnd: null,
+    contact: { name: 'ShiftMate', email: 'shiftmate@example.com', phone: '021 555 0100' },
   };
+
+  /** The trial as the real trial_()/trialPayload_() build it, from the real Logic.gs. */
+  function trialNow() {
+    return SM.trialStatus(state.trialEnd, new Date());
+  }
+  function trialPayload() {
+    const t = trialNow();
+    return { endDate: t.endDate, endsAt: t.endsAt ? t.endsAt.toISOString() : null,
+             daysLeft: t.daysLeft, locked: t.locked, lastWeek: t.lastWeek, contact: state.contact };
+  }
 
   /** A device row plus its token, the way connectTablet issues one. */
   function issueToken(kind, name, empId) {
@@ -139,18 +152,29 @@ function start(options) {
     };
     if (algo === 'sha256-salt-v2') payload.policy.pinSalt = state.pinSalt;
     if (state.omitOpenShifts) delete payload.openShifts;
+    payload.trial = trialPayload();
     return payload;
   }
 
-  /** Store taps, deduplicated by event_id, exactly as storeEvents_ does. */
+  /**
+   * Store taps, deduplicated by event_id, exactly as storeEvents_ does - including the trial rule:
+   * a tap made before the trial ended is stored however late it arrives, and one made after it is
+   * neither stored nor accepted but listed in `deferred` (docs/M6-PLAN.md §3.4).
+   */
   function storeEvents(events) {
+    const endsAt = trialNow().endsAt;
     const have = new Set(state.sheet.map((r) => r.event_id));
     const accepted = [];
+    const deferred = [];
     let inserted = 0;
     const sorted = (events || []).slice().sort((a, b) =>
       String(a.tablet_time) < String(b.tablet_time) ? -1 : 1);
     for (const ev of sorted) {
       if (!ev || !ev.event_id) continue;
+      if (!have.has(ev.event_id) && !SM.tapAllowed(ev.tablet_time, endsAt)) {
+        deferred.push(ev.event_id);
+        continue;
+      }
       accepted.push(ev.event_id);                       // already stored still counts as accepted
       if (have.has(ev.event_id)) continue;
       have.add(ev.event_id);
@@ -159,7 +183,7 @@ function start(options) {
                          tablet_time: ev.tablet_time, received: new Date().toISOString() });
       inserted++;
     }
-    return { accepted, inserted };
+    return { accepted, deferred, inserted };
   }
 
   const echo = http.createServer((req, res) => {
@@ -311,7 +335,8 @@ function start(options) {
             req.destroy();
             return undefined;
           }
-          return done({ accepted: stored.accepted, inserted: stored.inserted });
+          return done({ accepted: stored.accepted, deferred: stored.deferred,
+                        inserted: stored.inserted, trial: trialPayload() });
         }
 
         return fail('BAD_OP');

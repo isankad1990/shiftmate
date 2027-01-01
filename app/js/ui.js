@@ -14,7 +14,7 @@ var SMUi = (function () {
   var MANAGER_IDLE_MS = 60 * 1000;    // manager screens: 60 s idle -> Home
 
   var SCREENS = ['home', 'pin', 'day', 'nobreak', 'confirm', 'setup', 'manager',
-                 'manager-signin', 'change-conn'];
+                 'manager-signin', 'change-conn', 'locked'];
 
   var LOCK_PAIRING = '__pairing__';   // the pairing key has no employee of its own
   var LOCK_ICON = '<svg width="54" height="54" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
@@ -45,7 +45,7 @@ var SMUi = (function () {
   var data = { shopName: '', employees: [], events: [], allEvents: [], serverOpenShifts: null,
                pending: 0, oldest: null, lastSyncAt: null, sync: {}, persisted: false,
                device: '', deviceKind: 'shop_tablet', conn: null, policy: null,
-               locks: {}, offlineReady: false };
+               trial: null, held: 0, locks: {}, offlineReady: false };
 
   var timers = { idle: null, confirm: null, lock: null };
 
@@ -85,8 +85,15 @@ var SMUi = (function () {
     // leaving the manager area forgets the typed PIN and the admin's key: the next write asks again
     if (typeof SMAuth !== 'undefined') { SMAuth.close('left manager area'); SMAuth.clearAdminKey(); }
     clearTimeout(timers.lock);
-    renderHome();
-    show('home');
+    // a shop whose trial has run out gets the lock screen instead of Home: there are no staff
+    // tiles to press, so no new taps can be recorded (docs/M6-PLAN.md §3.5)
+    if (data.trial && data.trial.locked) {
+      renderLocked();
+      show('locked');
+    } else {
+      renderHome();
+      show('home');
+    }
     // the tablet has just gone quiet: a new version that is waiting may take over now
     if (typeof SMUpdate !== 'undefined') SMUpdate.onIdle();
   }
@@ -111,7 +118,12 @@ var SMUi = (function () {
         data.serverOpenShifts = Array.isArray(boot.openShifts) ? boot.openShifts : null;
         data.events = SMState.todayOnly(data.allEvents, new Date());
         data.pending = outbox.length;
+        data.held = outbox.filter(function (ev) { return ev.held; }).length;
         data.oldest = outbox.length ? outbox[0].tablet_time : null;
+        // where the shop stands in its trial: the cached end date, this tablet's clock, and when
+        // the Sheet last heard from us (which is what decides the 48-hour grace - §3.4a)
+        data.bootTrial = boot.trial || null;
+        data.trial = SMState.trialState(data.bootTrial, new Date(), sync.lastSyncAt);
         data.lastSyncAt = sync.lastSyncAt;
         data.sync = sync;
         data.persisted = r[4];
@@ -140,6 +152,14 @@ var SMUi = (function () {
     // the "catching up" banner depends on how long the oldest entry has waited,
     // so the passing of time alone can bring it on
     if (view.screen === 'home') renderConnection();
+    // the trial can run out, or the grace window close, with nobody touching the tablet: re-read
+    // it from the cache every second and change screen the moment it flips either way
+    if (view.screen === 'home' || view.screen === 'locked') {
+      var locked = !!(data.trial && data.trial.locked);
+      data.trial = SMState.trialState((data.bootTrial || null), now, data.lastSyncAt);
+      if (!!data.trial.locked !== locked) goHome();
+      else if (view.screen === 'locked') renderLocked();
+    }
   }
 
   // ------------------------------------------------------------------ Home
@@ -181,6 +201,41 @@ var SMUi = (function () {
     });
 
     renderConnection(now);
+  }
+
+  // ------------------------------------------------------------------ trial ended
+  /**
+   * The lock screen (docs/M6-PLAN.md §3.5). Everything on it comes from the cached bootstrap, so
+   * it works with no Wi-Fi - which is the whole point: a tablet must lock itself without being
+   * told to, and unlock itself the moment a bootstrap says the licence is good again.
+   */
+  function renderLocked() {
+    var t = data.trial || {};
+    text('locked-shop', data.shopName || 'Time clock');
+    text('locked-body', 'ShiftMate\u2019s trial for ' + (data.shopName || 'this shop') +
+      (t.endDate ? ' finished on ' + SMState.trialEndLabel(t) : ' has finished') + '.');
+
+    var contact = t.contact || {};
+    var box = $('locked-contact');
+    var lines = [contact.email, contact.phone].filter(function (x) { return !!x; });
+    box.textContent = '';
+    var lead = document.createElement('span');
+    lead.textContent = lines.length
+      ? 'Contact ShiftMate to keep using it:'
+      : 'Contact ShiftMate to keep using it.';
+    box.appendChild(lead);
+    lines.forEach(function (line) {
+      var el = document.createElement('span');
+      el.textContent = line;
+      box.appendChild(el);
+    });
+
+    // what is still on the tablet, in the words that matter to a shop: nothing is lost
+    var waiting = data.pending;
+    text('locked-waiting', waiting
+      ? 'Times already recorded are safe. ' + waiting + ' ' + (waiting === 1 ? 'entry is' : 'entries are') +
+        ' still to be sent, and will go as soon as ShiftMate confirms the licence.'
+      : 'Times already recorded are safe and have all reached ShiftMate.');
   }
 
   /**
@@ -534,6 +589,7 @@ var SMUi = (function () {
     $('nb-back').addEventListener('click', function () { renderDay(); show('day'); });
     $('nb-yes').addEventListener('click', function () { tap('no_break'); });
     $('btn-manager').addEventListener('click', function () { SMManager.openSignIn(); });
+    $('locked-manager').addEventListener('click', function () { SMManager.openSignIn(); });
 
     ['pointerdown', 'keydown'].forEach(function (type) {
       document.addEventListener(type, pokeIdle, true);
@@ -556,6 +612,11 @@ var SMUi = (function () {
   function refresh() {
     return reload().then(function () {
       if (view.busy) renderConnection();
+      // a bootstrap can arrive saying the trial has ended, or that it has been extended, while
+      // Home or the lock screen is the thing on display: swap them over
+      else if (view.screen === 'home' && data.trial && data.trial.locked) goHome();
+      else if (view.screen === 'locked' && !(data.trial && data.trial.locked)) goHome();
+      else if (view.screen === 'locked') renderLocked();
       else if (view.screen === 'home') renderHome();
       else if (view.screen === 'day') renderDay();
       else if (view.screen === 'manager') SMManager.renderPanel();
@@ -567,6 +628,7 @@ var SMUi = (function () {
     PIN_IDLE_MS: PIN_IDLE_MS, DAY_IDLE_MS: DAY_IDLE_MS, CONFIRM_MS: CONFIRM_MS,
     LOCK_PAIRING: LOCK_PAIRING, MANAGER_IDLE_MS: MANAGER_IDLE_MS,
     wire: wire, show: show, goHome: goHome, reload: reload, refresh: refresh,
+    renderLocked: renderLocked,
     openPin: openPin, employee: employee, armIdle: armIdle,
     renderHome: renderHome, renderConnection: renderConnection, tickClocks: tickClocks,
     view: view, data: data,

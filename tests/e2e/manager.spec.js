@@ -22,6 +22,15 @@ test.beforeEach(async ({ context }) => {
 });
 
 // ------------------------------------------------------------------ sign-in
+test('the sign-in screen names the shop and offers the ShiftMate admin door', async ({ page }) => {
+  await h.connect(page, server);
+  await page.click('#btn-manager');
+  // the subtitle is the shop name here too, as it is on the panel - not the word "ShiftMate"
+  await expect(page.locator('#signin-shop')).toHaveText('Sunrise Café');
+  // and the link is named for what it opens, not for the thing you type into it
+  await expect(page.locator('#use-pairing-key')).toHaveText('ShiftMate admin');
+});
+
 test('the Manager button offers only the managers, plus the pairing key', async ({ page }) => {
   await h.connect(page, server);
   await page.click('#btn-manager');

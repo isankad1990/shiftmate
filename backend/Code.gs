@@ -33,6 +33,8 @@
  *   DEVICES               the device registry (JSON). One active shop tablet; several managers.
  *   PIN_LOCKS, REQ_SEEN, RATE   the 3-strike lockouts, seen requestIds, rate-limit counters.
  *   MANAGER_DEVICE_LIMIT  how many manager devices this shop may have (default 5).
+ *   TRIAL_END             last day of the trial, shop-local 'YYYY-MM-DD'. NO PROPERTY = NO LIMIT,
+ *                         which is both the licensed state and a Sheet where none was ever set.
  *   LEGACY_KEY_POSTS      'on' until the shop tablet has upgraded and claimed its registration.
  *   WEB_APP_URL           the deployed web app link, pasted in and health-checked (see
  *                         showConnection for why it is not read back from Apps Script).
@@ -87,6 +89,9 @@ function onOpen() {
       .addItem('Remove a device…', 'removeDevice')
       .addItem('Set manager device limit…', 'setDeviceLimit'))
     .addSeparator()
+    .addItem('Set trial end date…', 'setTrialEnd')
+    .addItem('Clear trial (licensed)', 'clearTrialEnd')
+    .addSeparator()
     .addItem('Change pairing key…', 'changePairingKey')
     .addSeparator()
     .addItem('Send a TEST report for this week now', 'sendTestReport')
@@ -135,6 +140,8 @@ function setup() {
     ['Report email(s)', Session.getEffectiveUser().getEmail(), 'Where the weekly report is sent. Separate several with commas.'],
     ['Drive folder', 'ShiftMate weekly reports', 'Google Drive folder for the report copies (created if missing).'],
     ['Tablet offline alert (hours)', 2, 'Email if the tablet has not been in touch for this long (7 am–7 pm only).'],
+    ['ShiftMate contact email', '', 'Shown on a device when the trial has ended. The ShiftMate address, not the shop\'s.'],
+    ['ShiftMate contact phone', '', 'Shown beside it, so a shop can ring instead of emailing.'],
     ['Report schedule', 'Every Sunday 10:00 pm (Mon–Sun week)', 'Fixed.'],
   ];
   var have = set.getRange(1, 1, set.getLastRow(), 1).getValues().map(function (r) { return r[0]; });
@@ -304,6 +311,80 @@ function changePairingKey() {
     '(ShiftMate › Show tablet connection details shows the key again if you need it.)');
 }
 
+// ====================================================================== the trial
+/** Where the shop is in its trial right now. No TRIAL_END property means no limit. */
+function trial_() {
+  configure_();
+  return SM.trialStatus(prop_('TRIAL_END'), new Date());
+}
+
+/** The trial as `bootstrap` sends it: plain values, with the contact a locked screen shows. */
+function trialPayload_() {
+  var t = trial_();
+  return { endDate: t.endDate, endsAt: t.endsAt ? t.endsAt.toISOString() : null,
+           daysLeft: t.daysLeft, locked: t.locked, lastWeek: t.lastWeek,
+           contact: settings_().contact };
+}
+
+/**
+ * Set the last day of the trial. Shop-local date, and the trial runs to the END of it, so the
+ * confirm says the day in words — "ends at the end of Friday 29 January 2027" is checkable in a way
+ * that a bare 2027-01-29 is not.
+ */
+function setTrialEnd() {
+  var ui = SpreadsheetApp.getUi();
+  configure_();
+  var current = prop_('TRIAL_END');
+  var res = ui.prompt('Set trial end date',
+    'The last day the shop can use ShiftMate, as YYYY-MM-DD (for example 2027-01-29).\n\n' +
+    'The trial runs to the END of that day, shop time.\n\n' +
+    (current ? 'Now: ' + current + '\n\n' : 'No trial date is set, so there is no limit.\n\n') +
+    'Type the date:', ui.ButtonSet.OK_CANCEL);
+  if (res.getSelectedButton() !== ui.Button.OK) return;
+  var key = String(res.getResponseText() || '').trim();
+  var status = SM.trialStatus(key, new Date());
+  if (!status.endDate) {
+    ui.alert('That is not a date.\n\nIt must look like 2027-01-29 — four digits, two, two. ' +
+      'Nothing was changed.');
+    return;
+  }
+  var label = Utilities.formatDate(status.endsAt, TZ, 'EEEE d MMMM yyyy');
+  var answer = ui.alert('Set the trial end date?',
+    'The trial will end at the end of ' + label + ' (' + status.endDate + ').\n\n' +
+    (status.locked
+      ? 'That is in the PAST, so every device of this shop will lock as soon as it hears about it. ' +
+        'Taps made before that moment are still accepted and still reach the Time log.\n\n'
+      : 'Days left from today: ' + status.daysLeft + '.\n\n') +
+    'Managers will see the date and the days left; staff see nothing until it locks.',
+    ui.ButtonSet.YES_NO);
+  if (answer !== ui.Button.YES) return;
+  setProp_('TRIAL_END', status.endDate);
+  var contact = settings_().contact;
+  ui.alert('Trial end date set: ' + label + '.\n\n' +
+    (contact.email || contact.phone
+      ? 'A locked device will show ' + [contact.email, contact.phone].filter(String).join(' · ') + '.'
+      : 'WARNING: no ShiftMate contact email or phone is set on the Settings tab, so a locked ' +
+        'device cannot tell the shop who to contact. Fill those two rows in.') +
+    '\n\nEach device picks this up at its next staff-list refresh (within 10 minutes).');
+}
+
+/** Remove the limit: the shop has bought ShiftMate. */
+function clearTrialEnd() {
+  var ui = SpreadsheetApp.getUi();
+  var current = prop_('TRIAL_END');
+  if (!current) {
+    ui.alert('There is no trial date set, so this shop already has no limit.');
+    return;
+  }
+  var answer = ui.alert('Clear the trial?',
+    'The trial date ' + current + ' will be removed and this shop will have no limit.\n\n' +
+    'Any device that has locked itself unlocks at its next staff-list refresh, and anything it has ' +
+    'been holding back is sent then.', ui.ButtonSet.YES_NO);
+  if (answer !== ui.Button.YES) return;
+  props_().deleteProperty('TRIAL_END');
+  ui.alert('Trial cleared. This shop now has no limit.');
+}
+
 // ====================================================================== devices
 /**
  * Rewrite the Devices tab from the registry. A view: the script property is the truth.
@@ -452,6 +533,7 @@ var MESSAGES = {
   DEVICE_LIMIT: 'This shop has as many manager devices as its licence allows.',
   FROZEN: 'Too many wrong tries. Try again later.',
   BAD_REQUEST_ID: 'That request was missing its requestId.',
+  TRIAL_ENDED: 'ShiftMate\'s trial for this shop has ended. Contact ShiftMate to keep using it.',
   LEGACY_OFF: 'This tablet is running an old version of the app and can no longer connect.',
 };
 
@@ -475,6 +557,11 @@ function settings_() {
     emails: String(s['Report email(s)'] || '').split(',').map(function (x) { return x.trim(); }).filter(String),
     folder: String(s['Drive folder'] || 'ShiftMate weekly reports'),
     offlineHours: Number(s['Tablet offline alert (hours)']) || 2,
+    // what a locked device shows a stranded shop assistant: deliberately NOT Report email(s),
+    // which is where the weekly report goes (the ShiftMate admin account)
+    contact: { name: 'ShiftMate',
+               email: String(s['ShiftMate contact email'] || '').trim(),
+               phone: String(s['ShiftMate contact phone'] || '').trim() },
   };
 }
 
@@ -593,6 +680,9 @@ function bootstrapData_(salt, algo, opts) {
   // PIN_SALT is not a secret — it is sent to every device — but there is no reason to hand it to
   // an rc3 tablet that cannot use it, so it rides with the algorithm that needs it.
   if (algo === SM.ALGO_SALT) out.policy.pinSalt = salt;
+  // the trial, with the contact a locked screen shows. A reply with NO trial field at all means no
+  // limit, so a tablet talking to an older deployment can never lock itself by accident.
+  out.trial = trialPayload_();
   if (options.device) {
     out.device = { id: options.device.id, kind: options.device.kind, name: options.device.name || '' };
   }
@@ -641,6 +731,15 @@ function route_(body) {
   if (spec.auth) {
     var checked = checkPin_(auth.empId, auth.pin);
     if (!checked.ok) return fail_(op, checked.error, checked.extra);
+  }
+
+  // A manager write after the trial has ended is refused outright, with who to contact. Reads, the
+  // heartbeat and every admin operation go through: the admin must be able to connect a device and
+  // extend the trial from the tablet, and a manager must be able to press Sync now so taps from
+  // before the end date still reach the Sheet. `events` is not blocked here either — each tap is
+  // judged by its own time in storeEvents_.
+  if (SM.trialBlocks(spec, trial_())) {
+    return fail_(op, 'TRIAL_ENDED', { contact: settings_().contact, trial: trialPayload_() });
   }
 
   // Idempotency: the same requestId twice returns the first answer instead of doing the work again.
@@ -774,10 +873,12 @@ function opEvents_(body, device) {
   var lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
-    var stored = storeEvents_(body.events, device.name || body.device || 'Shop tablet');
+    var status = trial_();
+    var stored = storeEvents_(body.events, device.name || body.device || 'Shop tablet', status.endsAt);
     touchDevice_(device, body.status || {});
     heartbeat_(device.name || 'Shop tablet', body.status || {}, new Date(), device);
-    return done_('events', { accepted: stored.accepted, inserted: stored.inserted });
+    return done_('events', { accepted: stored.accepted, deferred: stored.deferred,
+                             inserted: stored.inserted, trial: trialPayload_() });
   } finally {
     lock.releaseLock();
   }
@@ -797,7 +898,9 @@ function legacyPost_(body) {
   try {
     var name = String(body.device || 'Shop tablet');
     var legacyDevice = adoptLegacyTablet_(name);
-    var stored = storeEvents_(body.events, name);
+    // an rc3 tablet does not know about `deferred` and will keep re-sending a tap the trial does
+    // not cover. That is at-least-once working as designed: nothing is lost, nothing is stored.
+    var stored = storeEvents_(body.events, name, trial_().endsAt);
     touchDevice_(legacyDevice, body.status || {});
     heartbeat_(name, body.status || {}, new Date(), legacyDevice);
     return json_({ ok: true, accepted: stored.accepted, inserted: stored.inserted });
@@ -821,8 +924,15 @@ function adoptLegacyTablet_(name) {
   return row;
 }
 
-/** Write taps into the Time log, deduplicated by event_id. Shared by the op and the legacy path. */
-function storeEvents_(events, deviceName) {
+/**
+ * Write taps into the Time log, deduplicated by event_id. Shared by the op and the legacy path.
+ *
+ * `endsAt` is the trial's last moment, or null for a licensed shop. A tap made BEFORE it is stored
+ * however late it arrives — it is payroll, and payroll belongs to the client whether or not they
+ * have paid. A tap made after it is neither stored nor accepted: it comes back in `deferred`, and
+ * the tablet holds it without deleting it and without retrying (docs/M6-PLAN.md §3.4).
+ */
+function storeEvents_(events, deviceName, endsAt) {
   var sh = sheet_(T.log);
   var n = sh.getLastRow() - 1;
   var have = {};
@@ -830,10 +940,16 @@ function storeEvents_(events, deviceName) {
   var names = {};
   employees_().forEach(function (x) { names[x.id] = x.name; });
   var now = new Date();
-  var rows = [], accepted = [];
+  var rows = [], accepted = [], deferred = [];
   (events || []).slice().sort(function (a, b) { return String(a.tablet_time) < String(b.tablet_time) ? -1 : 1; })
     .forEach(function (ev) {
       if (!ev || !ev.event_id) return;
+      // a tap the trial does not cover: held on the tablet, not stored and not accepted. One
+      // already in the log stays accepted, so a licence that lapsed cannot un-store anything.
+      if (!have[ev.event_id] && !SM.tapAllowed(ev.tablet_time, endsAt)) {
+        deferred.push(ev.event_id);
+        return;
+      }
       accepted.push(ev.event_id);                    // already stored also counts as accepted
       if (have[ev.event_id] || SM.ACTIONS.indexOf(ev.action) < 0) return;
       have[ev.event_id] = true;
@@ -844,7 +960,7 @@ function storeEvents_(events, deviceName) {
                  String(deviceName || ''), '', '', '', '', stamp]);
     });
   if (rows.length) sh.getRange(sh.getLastRow() + 1, 1, rows.length, LOG_HEAD.length).setValues(rows);
-  return { accepted: accepted, inserted: rows.length };
+  return { accepted: accepted, deferred: deferred, inserted: rows.length };
 }
 
 /**

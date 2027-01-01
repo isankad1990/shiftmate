@@ -529,6 +529,81 @@ Found by Isanka with backend v6 deployed and the tablet still on `1.0.0-rc3`.
   without anyone noticing.
 
 
+## The trial lock (M6a, 1.2.0-rc1, 1 Jan 2027)
+
+- **No `TRIAL_END` property means no limit.** That is the licensed state *and* the state of a Sheet
+  where a trial was never set, so the one thing a missing property can never do is lock a shop out.
+  The same rule runs through the whole feature: a `bootstrap` reply with no `trial` field at all, a
+  `trial` with no `endsAt`, an unparseable date — all of them mean "no limit".
+- **The trial runs to the END of its last day, in shop time.** "Ends on the 29th" has to mean the
+  29th is a working day, or the owner and ShiftMate are counting different things. The instant is
+  `23:59:59.999` Pacific/Auckland, which is never inside a daylight-saving gap (the clocks move at
+  2 am), so it is always exact.
+- **The date-to-instant arithmetic lives in ONE place, `SM.shopInstant`, and the tablet is sent the
+  answer.** `localParts` maps an instant to shop-local parts; this is the inverse, which it cannot do
+  directly, so the function assumes the wall clock is UTC and shifts by the difference — twice,
+  because one shift can land the other side of a daylight-saving change. Writing it found the bug it
+  exists to avoid: `localParts` reports no seconds, so comparing it against an instant that has them
+  put 59.999 s straight into the offset and made the end of the trial 11:00:59.997Z instead of
+  10:59:59.999Z. Both sides are truncated to the minute now, and four dates are pinned by a test,
+  including both 2027 transition days. The tablet does **not** have a mirror of this: it reads
+  `trial.endsAt` and compares, so there is nothing to drift.
+- **A tap is judged by its own time, not by the clock when it arrives.** A tap made before the end
+  date is stored however late it syncs — it is payroll, and payroll is the client's whether or not
+  they have paid. A tap made after it comes back in `deferred`: not stored, and deliberately **not**
+  accepted either, because `accepted` means "the Sheet has it" and the tablet deletes on that word.
+- **`deferred` is held, not retried.** Refusing the tap outright would have the tablet re-sending it
+  every 30 seconds for as long as the trial stayed over; listing it in `accepted` would delete a
+  record the Sheet never kept. So it sits in the outbox with `held: true`, out of the sync's reach,
+  until a `bootstrap` says the shop is unlocked. `CLAUDE.md` rule 2 says so now.
+- **Releasing held taps sends them at once.** Found by the end-to-end test: extending the trial freed
+  them but nothing posted, so a shop that had just paid watched them sit there until the next
+  30-second tick. `releaseHeld()` returns how many it freed and `applyBootstrap` starts a pass when
+  that is more than none.
+- **`pending` counts held taps; the sync does not.** The Sheet is told the true number, because that
+  is what would be lost if the tablet were replaced, and the panel shows `Held for the licence`
+  separately — a different sentence with a different thing to do about it. The follow-up sync chains
+  on `sendable`, not `pending`, or it would spin.
+- **The 48-hour offline grace, and why it is safe to give away.** *(Isanka, "Change C" — it replaced
+  a draft in which the pairing key unlocked a locked screen, which would have meant reading the
+  admin key to a shop assistant over the phone.)* If the tablet cannot reach the Sheet it keeps
+  taking taps for 48 hours past the cached end date. Two things make that safe: a tablet that *is*
+  in contact gets no grace at all (the Sheet has told it the truth), and the server decides
+  afterwards — taps made in the window are stamped after `endsAt`, so they are stored if the trial
+  really was extended and come back `deferred` if it was not. A shop that never pays gets no usable
+  record out of the grace, and a shop that did pay never loses a day to a broken router.
+- **The window runs from `endsAt`, not from the last contact**, so staying offline cannot stretch it.
+- **"Out of touch" is ten minutes, two heartbeat periods.** *(judgement call.)* One missed heartbeat
+  is a slow moment; two in a row is a tablet that is not being heard. Any shorter and a tablet would
+  claim grace between two ordinary heartbeats.
+- **The lock screen is shown instead of Home, not over it.** The staff tiles are not drawn at all, so
+  there is nothing to press — which is a stronger promise than a disabled button. The **Manager**
+  button stays, read-only with Sync now enabled, because taps from before the end date still have to
+  be able to reach the Sheet, and the admin still has to be able to connect a device.
+- **The tablet locks and unlocks itself with nobody touching it.** The one-second clock tick
+  re-reads the trial, and a bootstrap that changes the answer swaps the screen. Both paths were
+  needed: the tick alone missed the case where a bootstrap arrived while Home was on screen, which is
+  exactly how the first run of the end-to-end tests failed.
+- **The report path knows nothing about the trial, and a test reads the source to prove it.** Unsent
+  payroll is the client's whether or not they have paid, so `tick`, `weeklyReports_`,
+  `updatedReports_`, `sendReport_` and `tabletCheck_` are asserted to contain no reference to it —
+  the same trick as `tests/sw.test.js` and its version literals. A rule nobody can see is a rule that
+  gets broken by the next edit.
+- **The ShiftMate contact is its own two Settings rows, not Report email(s).** The report goes to the
+  ShiftMate admin account; the contact is what a stranded shop assistant reads off a locked screen.
+  Setting a trial date with neither filled in warns about exactly that.
+- **"Use pairing key" is now "ShiftMate admin", and the sign-in screen shows the shop name.**
+  *(Isanka, M6a.)* The link is named for what it opens rather than for what you type into it, and
+  that header subtitle was the only manager screen still saying "ShiftMate" where the others say the
+  shop. The id `#use-pairing-key` is unchanged: the label moved, the door did not.
+- **The service-worker wait in `tests/e2e/pwa.spec.js` is 40 seconds, not 15.** Adding M6a's tests
+  made the suite long enough that installing a worker and precaching the shell sometimes took longer
+  than that — surfacing as a random failure in whichever service-worker test was unlucky, a different
+  one in each of three runs. Measured rather than assumed: the same suite without M6a passed, and
+  with the longer wait it passes twice in a row. Nothing there waits on the app deciding something,
+  only on Chromium.
+
+
 ## Code and tests
 
 - **Plain scripts with a `module.exports` footer, like `Logic.gs`** — no framework, no build step,

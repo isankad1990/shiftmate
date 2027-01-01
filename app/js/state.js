@@ -14,6 +14,8 @@ var SMState = (function () {
   var DUP_MS = 2 * 60 * 1000;          // must stay equal to DUP_MS in backend/Logic.gs
   var CATCH_UP_MS = 2 * 60 * 1000;     // how long a waiting entry may sit before we mention it
   var DRIFT_MS = 2 * 60 * 1000;        // tablet clock vs serverTime: more than this is worth a warning
+  var GRACE_MS = 48 * 60 * 60 * 1000;  // how long a tablet out of touch keeps working past the trial
+  var CONTACT_STALE_MS = 10 * 60 * 1000;   // two heartbeat periods: below this the Sheet has heard from us
   var MIN_MS = 60 * 1000;              // the payroll rule: seconds are dropped before any sum
   var TZ = 'Pacific/Auckland';
   var LABEL = { in: 'In', break_start: 'Break start', break_end: 'Break end', out: 'Out' };
@@ -262,6 +264,66 @@ var SMState = (function () {
     return 4;
   }
 
+  // ------------------------------------------------------------------ the trial (M6a)
+  /**
+   * Where this device stands in the shop's trial, from the cached `trial` block and the tablet's
+   * own clock - so it locks itself with no Wi-Fi, which is the point (docs/M6-PLAN.md §3.5).
+   *
+   * THE 48-HOUR OFFLINE GRACE (§3.4a). If the tablet cannot reach the Sheet, it keeps taking taps
+   * for up to 48 hours past the cached end date. The failure that exists for: the trial is extended
+   * in the Sheet, the shop's Wi-Fi is down, and the tablet locks on a date that is no longer true -
+   * with the fix on the other side of the broken network. Two things make it safe to give away:
+   *   - a tablet that IS in contact gets no grace at all. The Sheet has told it the truth.
+   *   - the server stays authoritative. Taps made in the window are stamped after `endsAt`, so on
+   *     reconnecting they are stored if the trial really was extended, and come back `deferred` if
+   *     it was not. A shop that never pays gets no usable record out of the grace.
+   * The window runs from `endsAt`, not from the last contact, so staying offline cannot stretch it.
+   *
+   * `endsAt` comes from the server; this never computes it from `endDate`, because the
+   * date-to-instant arithmetic (daylight saving and all) lives in one place, `SM.shopInstant`.
+   * No `trial`, no `endDate` or no `endsAt` all mean NO LIMIT - an older deployment, or a licensed
+   * shop, can never lock a tablet by accident.
+   */
+  function trialState(trial, now, lastContactAt) {
+    var out = { endDate: null, endsAt: null, daysLeft: null, locked: false, lastWeek: false,
+                inGrace: false, graceUntil: null, msOfGraceLeft: 0,
+                contact: (trial && trial.contact) || null };
+    if (!trial || !trial.endDate || !trial.endsAt) return out;
+    var endsAt = toDate(trial.endsAt);
+    if (!isDate(endsAt)) return out;
+    var t = toDate(now).getTime();
+    out.endDate = trial.endDate;
+    out.endsAt = endsAt;
+    out.daysLeft = typeof trial.daysLeft === 'number' ? trial.daysLeft : null;
+    out.lastWeek = out.daysLeft !== null && out.daysLeft <= 7;
+    if (!isFinite(t) || t <= endsAt.getTime()) return out;      // the trial is still running
+
+    var graceUntil = new Date(endsAt.getTime() + GRACE_MS);
+    var since = toDate(lastContactAt);
+    // one missed heartbeat is not "offline"; nothing for two of them in a row is
+    var outOfTouch = !isDate(since) || (t - since.getTime()) > CONTACT_STALE_MS;
+    out.graceUntil = graceUntil;
+    out.inGrace = outOfTouch && t < graceUntil.getTime();
+    out.msOfGraceLeft = out.inGrace ? graceUntil.getTime() - t : 0;
+    out.locked = !out.inGrace;
+    return out;
+  }
+
+  /** "2 days left", "the last day", "ended 3 days ago" - how a manager reads the countdown. */
+  function trialDaysLabel(state) {
+    if (!state || state.daysLeft === null || state.daysLeft === undefined) return '';
+    var n = state.daysLeft;
+    if (n > 1) return n + ' days left';
+    if (n === 1) return '1 day left';
+    if (n === 0) return 'the last day';
+    return 'ended ' + (n === -1 ? 'yesterday' : (-n) + ' days ago');
+  }
+
+  /** "Friday 29 January" from the trial's shop-local end date. */
+  function trialEndLabel(state) {
+    return state && state.endDate ? fmtDayKey(state.endDate) : '';
+  }
+
   /**
    * A manager still on a 4-digit PIN: the app nags until the ShiftMate admin sets a 6-digit one.
    *
@@ -507,6 +569,8 @@ var SMState = (function () {
     makeEvent: makeEvent, noBreakPair: noBreakPair,
     looksLikeWebAppUrl: looksLikeWebAppUrl, looksLikePairingKey: looksLikePairingKey,
     pinLengthOf: pinLengthOf, pinNeedsUpgrade: pinNeedsUpgrade,
+    GRACE_MS: GRACE_MS, CONTACT_STALE_MS: CONTACT_STALE_MS,
+    trialState: trialState, trialDaysLabel: trialDaysLabel, trialEndLabel: trialEndLabel,
     clockDrift: clockDrift, driftIsBad: driftIsBad,
     openShiftsBefore: openShiftsBefore, mergeOpenShifts: mergeOpenShifts,
     fmtTime: fmtTime, fmtDuration: fmtDuration, fmtDate: fmtDate, fmtDayKey: fmtDayKey, fmtAgo: fmtAgo,

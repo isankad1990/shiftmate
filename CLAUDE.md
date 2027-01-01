@@ -24,7 +24,9 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
 1. **Write locally first.** Every tap becomes an event `{event_id: crypto.randomUUID(), emp_id, action, tablet_time}`
    saved to IndexedDB *before* any network call. The UI never waits for the network.
 2. **At-least-once + idempotent.** Re-send until the server lists the `event_id` in `accepted`; only then delete it
-   locally. The server dedupes by `event_id`, so re-sending is always safe.
+   locally. The server dedupes by `event_id`, so re-sending is always safe. An id in **`deferred`**
+   (the trial ended before that tap) is the other answer: **hold it — do not delete it and do not
+   retry it** until a `bootstrap` reports the shop unlocked (M6a).
 3. **POST as a plain string body** (`fetch(url, {method:'POST', body: JSON.stringify(...)})` → `text/plain`).
    Never set `Content-Type: application/json` or custom headers: Apps Script cannot answer a CORS preflight.
 4. **Sync triggers:** after each tap, on the `online` event, every 30 s, and **again immediately after a sync
@@ -51,10 +53,10 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
 - Do not change the API (`docs/API.md`) without updating both sides and the tests.
 
 ## Commands
-- Backend logic tests: `node --test backend/test/*.test.js`  (82 tests, all must pass)
-- App unit tests: `node --test tests/*.test.js`  (111 tests)
+- Backend logic tests: `node --test backend/test/*.test.js`  (92 tests, all must pass)
+- App unit tests: `node --test tests/*.test.js`  (120 tests)
 - Report formula check (optional, needs LibreOffice recalc script): `RECALC_PY=/path/recalc.py python3 backend/test/validate_report_xlsx.py`
-- App end-to-end tests: `npx playwright test` (81 tests, Chromium, one worker) against the fake Apps Script in
+- App end-to-end tests: `npx playwright test` (92 tests, Chromium, one worker) against the fake Apps Script in
   `tests/e2e/fake-apps-script.js`, which mimics Apps Script's 302 redirect + CORS header and runs the real
   `backend/Logic.gs`. Put new tests in `tests/`.
 - Local run: `python3 -m http.server 8800 -d app` and open http://localhost:8800 (localhost is a secure context).
@@ -111,6 +113,13 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
 - **1.1.0-rc2:** the manager panel's "This tablet" card overflowed at 1280x800 (the App version row sat
   outside it). The card now fits its rows and scrolls inside itself if a later milestone adds more;
   `tests/e2e/panel-fit.spec.js` pins it at that size and on a phone.
+- **M6a done (code only), `APP_VERSION 1.2.0-rc1`:** the trial lock. `TRIAL_END` (a shop-local date,
+  set only from the Sheet menu) runs to the end of that day; `bootstrap` carries `trial`; a tap made
+  before the end date is stored however late it syncs and one made after it comes back `deferred` and
+  is held on the tablet. A locked tablet shows a lock screen instead of Home, with the Manager door
+  still open and Sync now still working. **48-hour offline grace**: out of touch with the Sheet, the
+  tablet keeps recording past the end date and warns managers - the server still decides afterwards
+  whether those taps count. Two Settings rows carry the ShiftMate contact shown on a locked screen.
 - **Next:** Isanka repastes `Logic.gs` + `Code.gs` (and `Report.gs` if it changed), deploys a new version,
   runs **ShiftMate › Set up / repair** (it adds the Devices tab, the two Tablet status columns, `PIN_SALT`
   and the pepper), re-drops `app/` on Netlify, then repeats `docs/DEPLOY.md` §3a/§3c and §4.8 — including

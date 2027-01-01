@@ -80,6 +80,59 @@ var SMDb = (function () {
     });
   }
 
+  /**
+   * The taps a sync may actually send: everything in the outbox except the ones the Sheet has
+   * DEFERRED (docs/M6-PLAN.md §3.4). A deferred tap was made after the trial ended, so the Sheet
+   * neither stored it nor accepted it; re-sending it every 30 seconds would be pointless traffic,
+   * and deleting it would throw away a record that becomes payroll the day the shop licenses
+   * ShiftMate. So it waits here, held, until a bootstrap says the shop is no longer locked.
+   */
+  function sendableEvents() {
+    return allEvents().then(function (rows) {
+      return rows.filter(function (ev) { return !ev.held; });
+    });
+  }
+
+  /** Mark taps as held: not deleted, not retried, still counted on the screens. */
+  function holdEvents(ids) {
+    if (!ids || !ids.length) return Promise.resolve(0);
+    var wanted = {};
+    ids.forEach(function (id) { wanted[id] = true; });
+    return tx(OUTBOX, 'readwrite', function (s) {
+      var req = s.getAll();
+      req.onsuccess = function () {
+        (req.result || []).forEach(function (ev) {
+          if (wanted[ev.event_id] && !ev.held) {
+            ev.held = true;
+            s.put(ev);
+          }
+        });
+      };
+      return null;
+    }).then(function () { return ids.length; });
+  }
+
+  /**
+   * The licence is good again: let every held tap be sent. Resolves with how many were freed, so
+   * the caller can start a sync at once instead of leaving them until the next 30-second tick.
+   */
+  function releaseHeld() {
+    var freed = 0;
+    return tx(OUTBOX, 'readwrite', function (s) {
+      var req = s.getAll();
+      req.onsuccess = function () {
+        (req.result || []).forEach(function (ev) {
+          if (ev.held) {
+            delete ev.held;
+            freed++;
+            s.put(ev);
+          }
+        });
+      };
+      return null;
+    }).then(function () { return freed; });
+  }
+
   function deleteEvents(ids) {
     if (!ids || !ids.length) return Promise.resolve();
     return tx(OUTBOX, 'readwrite', function (s) {
@@ -88,10 +141,21 @@ var SMDb = (function () {
     });
   }
 
-  /** What the heartbeat reports: how many are waiting and since when. */
+  /**
+   * What the heartbeat reports and the screens count: how many are waiting and since when.
+   *
+   * `pending` is EVERYTHING in the outbox, held taps included, because that is what would be lost
+   * if this tablet were replaced — the Sheet is told the true number. `held` says how many of them
+   * are waiting for the licence rather than for Wi-Fi, which is a different sentence on the panel
+   * and a different thing to do about it.
+   */
   function pendingInfo() {
     return allEvents().then(function (rows) {
-      return { pending: rows.length, oldest: rows.length ? rows[0].tablet_time : null };
+      var held = rows.filter(function (ev) { return ev.held; });
+      var sendable = rows.filter(function (ev) { return !ev.held; });
+      return { pending: rows.length, held: held.length, sendable: sendable.length,
+               oldest: rows.length ? rows[0].tablet_time : null,
+               oldestSendable: sendable.length ? sendable[0].tablet_time : null };
     });
   }
 
@@ -181,6 +245,9 @@ var SMDb = (function () {
                              // then pin.js falls back to the pairing-key rule an rc3 tablet used.
                              policy: b.policy || null,
                              device: b.device || null,
+                             // no `trial` field at all means no limit: an older deployment can
+                             // never lock a tablet by accident (docs/M6-PLAN.md §3.2)
+                             trial: b.trial || null,
                              // null, not [], when the reply has no openShifts at all: an empty
                              // list means "the Sheet says nobody is stuck", and the manager
                              // screen words the notice differently when it knows that
@@ -244,6 +311,7 @@ var SMDb = (function () {
   return {
     DB_NAME: DB_NAME, open: open,
     addEvent: addEvent, addEvents: addEvents, allEvents: allEvents, deleteEvents: deleteEvents,
+    sendableEvents: sendableEvents, holdEvents: holdEvents, releaseHeld: releaseHeld,
     pendingInfo: pendingInfo,
     getConn: getConn, setConn: setConn, clearConn: clearConn,
     getBootstrap: getBootstrap, setBootstrap: setBootstrap, addToToday: addToToday,

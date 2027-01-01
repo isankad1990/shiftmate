@@ -420,6 +420,89 @@ var SM = (function () {
     });
   }
 
+  // ------------------------------------------------------------------ the trial (M6a)
+  /**
+   * The exact instant of a wall-clock time on a shop day, from the injected `localParts`.
+   *
+   * `localParts` maps an instant to shop-local parts; this is the inverse, which it cannot do
+   * directly. So: assume the wall clock is UTC, ask what that instant reads as locally, and shift by
+   * the difference. Twice, because the first shift can land on the other side of a daylight-saving
+   * change and pick up the wrong offset.
+   *
+   * 23:59:59.999 is never inside a daylight-saving gap in Pacific/Auckland (the clocks move at
+   * 2 am), so the end of a shop day is always exact.
+   */
+  function shopInstant(dateKey, hh, mm, ss, ms) {
+    var p = String(dateKey).split('-').map(Number);
+    var naive = Date.UTC(p[0], p[1] - 1, p[2], hh, mm, ss || 0, ms || 0);
+    var t = naive;
+    for (var i = 0; i < 2; i++) {
+      var local = localParts(new Date(t));
+      var bits = local.date.split('-').map(Number);
+      var asUtc = Date.UTC(bits[0], bits[1] - 1, bits[2], local.hh, local.mm);
+      // both sides truncated to the minute: localParts reports no seconds, so comparing it with an
+      // instant that has them puts the dropped 59.999 s straight into the offset
+      t = naive - (asUtc - Math.floor(t / 60000) * 60000);
+    }
+    return new Date(t);
+  }
+
+  /** Whole days from one shop day to another, both 'YYYY-MM-DD'. */
+  function daysBetween(fromKey, toKey) {
+    return Math.round((Date.parse(toKey + 'T00:00:00Z') - Date.parse(fromKey + 'T00:00:00Z')) / 864e5);
+  }
+
+  /**
+   * Where a shop is in its trial (docs/M6-PLAN.md §3).
+   *
+   * `endDate` is the TRIAL_END script property, a shop-local 'YYYY-MM-DD'. **No date means no
+   * limit** — that is the licensed state, and also a Sheet where a trial has never been set, so a
+   * missing property can never lock anybody out.
+   *
+   * The trial ends at the END of that day in shop time, because "ends on the 29th" has to mean the
+   * 29th is usable. `daysLeft` is 0 on that last day and goes negative afterwards; `lastWeek` is
+   * what turns the manager's reminder on.
+   */
+  function trialStatus(endDate, now) {
+    var key = String(endDate || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(key)) {
+      return { endDate: null, endsAt: null, daysLeft: null, locked: false, lastWeek: false };
+    }
+    var endsAt = shopInstant(key, 23, 59, 59, 999);
+    var daysLeft = daysBetween(localParts(now).date, key);
+    return {
+      endDate: key,
+      endsAt: endsAt,
+      daysLeft: daysLeft,
+      locked: Number(now) > endsAt.getTime(),
+      lastWeek: daysLeft <= 7,
+    };
+  }
+
+  /**
+   * May this tap be stored? The TAP's own time decides, not the clock when it arrives.
+   *
+   * A tap made before the trial ended is payroll, and payroll is the client's whether or not they
+   * have paid; it is stored however late it syncs. A tap made after it is held on the tablet
+   * instead (`deferred` in docs/API.md), so nothing is lost and nothing is given away.
+   */
+  function tapAllowed(tabletTime, endsAt) {
+    if (!endsAt) return true;
+    var t = tabletTime instanceof Date ? tabletTime.getTime() : Date.parse(tabletTime);
+    if (!isFinite(t)) return true;                  // an unreadable time is the dedupe's problem
+    return t <= (endsAt instanceof Date ? endsAt.getTime() : Date.parse(endsAt));
+  }
+
+  /**
+   * Is this operation refused because the trial has ended? Manager writes are; reads, the heartbeat
+   * and every ShiftMate-admin operation are not — the admin has to be able to connect a device and
+   * extend the trial from the tablet, and a manager has to be able to open the read-only panel and
+   * press Sync now so taps from before the end date can still be delivered.
+   */
+  function trialBlocks(spec, status) {
+    return !!(spec && spec.trialWrite && status && status.locked);
+  }
+
   // ------------------------------------------------------------------ Tablet status rows
   /**
    * Which Tablet status row a heartbeat belongs in, what to write there, and which rows are stale
@@ -785,6 +868,8 @@ var SM = (function () {
     renderDevices: renderDevices,
     tabletStatusRow: tabletStatusRow, staleStatusRows: staleStatusRows,
     offlineAlertRows: offlineAlertRows,
+    shopInstant: shopInstant, daysBetween: daysBetween,
+    trialStatus: trialStatus, tapAllowed: tapAllowed, trialBlocks: trialBlocks,
     pinRules: pinRules, pinUsable: pinUsable, pinShape: pinShape, verifyPin: verifyPin,
     isLocked: isLocked, lockedMsLeft: lockedMsLeft, recordFailure: recordFailure,
     clearFailures: clearFailures, registerAttempt: registerAttempt, pruneLocks: pruneLocks,

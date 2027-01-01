@@ -579,3 +579,111 @@ test('the tablet and the Sheet agree on what length each person types', () => {
     });
   });
 });
+
+// ================================================================= M6a: the trial, on the tablet
+// docs/M6-PLAN.md §3.4a. The tablet locks itself from the cached end date, with one exception: if
+// it cannot reach the Sheet it keeps working for 48 hours past it, because the thing that would
+// unlock it (an extended trial) is on the other side of the broken network.
+
+const ENDS_AT = '2027-01-29T10:59:59.999Z';          // 23:59:59.999 on 29 Jan, Auckland
+const END = Date.parse(ENDS_AT);
+const TRIAL = { endDate: '2027-01-29', endsAt: ENDS_AT, daysLeft: -1,
+                contact: { name: 'ShiftMate', email: 'a@b.c', phone: '021 555 0100' } };
+const HOUR = 36e5;
+
+test('inside the trial nothing is locked and nothing is in grace', () => {
+  const st = S.trialState({ endDate: '2027-01-29', endsAt: ENDS_AT, daysLeft: 12 }, END - 12 * 24 * HOUR, END);
+  assert.strictEqual(st.locked, false);
+  assert.strictEqual(st.inGrace, false);
+  assert.strictEqual(st.daysLeft, 12);
+  assert.strictEqual(st.lastWeek, false);
+  assert.strictEqual(st.endsAt.toISOString(), ENDS_AT);
+});
+
+test('grace case 3: a tablet in contact gets NO grace - it locks at the end date', () => {
+  // the Sheet has just told it the truth, so there is nothing to protect it from
+  const st = S.trialState(TRIAL, END + 60 * 1000, END - 60 * 1000);
+  assert.strictEqual(st.locked, true);
+  assert.strictEqual(st.inGrace, false);
+  assert.strictEqual(st.msOfGraceLeft, 0);
+});
+
+test('grace case 1+2: out of touch, it keeps working for 48 hours past the end date', () => {
+  // last heard from the Sheet five hours ago, one minute past the end of the trial
+  const st = S.trialState(TRIAL, END + 60 * 1000, END - 5 * HOUR);
+  assert.strictEqual(st.locked, false, 'the shop can still clock in');
+  assert.strictEqual(st.inGrace, true);
+  assert.strictEqual(st.graceUntil.toISOString(), new Date(END + 48 * HOUR).toISOString());
+  assert.ok(Math.abs(st.msOfGraceLeft - (48 * HOUR - 60 * 1000)) < 2);
+});
+
+test('grace case 4: the window runs from the end date, so staying offline cannot stretch it', () => {
+  // 50 hours past the end and never in touch: locked, whatever the last contact was
+  assert.strictEqual(S.trialState(TRIAL, END + 50 * HOUR, null).locked, true);
+  assert.strictEqual(S.trialState(TRIAL, END + 50 * HOUR, END - 40 * HOUR).locked, true);
+  // and the boundary itself
+  assert.strictEqual(S.trialState(TRIAL, END + 48 * HOUR - 1, null).inGrace, true);
+  assert.strictEqual(S.trialState(TRIAL, END + 48 * HOUR, null).inGrace, false, '48 hours exactly');
+  assert.strictEqual(S.trialState(TRIAL, END + 48 * HOUR, null).locked, true);
+});
+
+test('one missed heartbeat is not "out of touch"; two in a row is', () => {
+  // the Sheet hears from an idle tablet every 5 minutes, so the line is drawn at two periods
+  assert.strictEqual(S.CONTACT_STALE_MS, 10 * 60 * 1000);
+  const at = END + 60 * 1000;
+  assert.strictEqual(S.trialState(TRIAL, at, at - 9 * 60 * 1000).locked, true, 'still in contact');
+  assert.strictEqual(S.trialState(TRIAL, at, at - 11 * 60 * 1000).inGrace, true, 'out of touch');
+  // a tablet that has never synced at all is out of touch by definition
+  assert.strictEqual(S.trialState(TRIAL, at, null).inGrace, true);
+});
+
+test('a licensed shop, or an older deployment, can never lock a tablet', () => {
+  const far = Date.parse('2030-01-01T00:00:00Z');
+  [null, undefined, {}, { endDate: null }, { endDate: '2027-01-29' },
+   { endDate: '2027-01-29', endsAt: null }, { endDate: '2027-01-29', endsAt: 'soon' }]
+    .forEach((trial) => {
+      const st = S.trialState(trial, far, null);
+      assert.strictEqual(st.locked, false, JSON.stringify(trial));
+      assert.strictEqual(st.inGrace, false, JSON.stringify(trial));
+      assert.strictEqual(st.endsAt, null, JSON.stringify(trial));
+    });
+});
+
+test('the contact comes through untouched, for the lock screen to show', () => {
+  const st = S.trialState(TRIAL, END + HOUR, null);
+  assert.deepStrictEqual(st.contact, TRIAL.contact);
+  // even while the trial is still running, so the manager notice can name it
+  assert.deepStrictEqual(S.trialState(TRIAL, END - HOUR, null).contact, TRIAL.contact);
+});
+
+test('the tablet and the Sheet agree about being locked', () => {
+  // SM decides it in the Sheet; SMState decides it on the tablet from what SM sent. They must not
+  // differ by a day, in either direction - so feed both the same moments, with the tablet in
+  // contact (no grace, which is the case where the two rules have to give the same answer).
+  ['2027-01-29', '2027-06-30', '2027-04-04', '2027-09-26'].forEach((endDate) => {
+    const server = SM.trialStatus(endDate, nz(1, '12:00'));
+    const endsAt = server.endsAt.getTime();
+    [-2 * HOUR, -1000, 0, 1, 1000, 2 * HOUR, 26 * HOUR].forEach((offset) => {
+      const at = endsAt + offset;
+      const sheet = SM.trialStatus(endDate, new Date(at));
+      const tablet = S.trialState({ endDate: endDate, endsAt: server.endsAt.toISOString(),
+                                    daysLeft: sheet.daysLeft }, at, at);
+      assert.strictEqual(tablet.locked, sheet.locked, `${endDate} at ${offset} ms`);
+      assert.strictEqual(tablet.lastWeek, sheet.lastWeek, `${endDate} at ${offset} ms`);
+      assert.strictEqual(tablet.endsAt.getTime(), endsAt, `${endDate} endsAt`);
+    });
+  });
+});
+
+test('the countdown reads the way a manager would say it', () => {
+  assert.strictEqual(S.trialDaysLabel({ daysLeft: 12 }), '12 days left');
+  assert.strictEqual(S.trialDaysLabel({ daysLeft: 2 }), '2 days left');
+  assert.strictEqual(S.trialDaysLabel({ daysLeft: 1 }), '1 day left');
+  assert.strictEqual(S.trialDaysLabel({ daysLeft: 0 }), 'the last day');
+  assert.strictEqual(S.trialDaysLabel({ daysLeft: -1 }), 'ended yesterday');
+  assert.strictEqual(S.trialDaysLabel({ daysLeft: -4 }), 'ended 4 days ago');
+  assert.strictEqual(S.trialDaysLabel({ daysLeft: null }), '');
+  assert.strictEqual(S.trialDaysLabel(null), '');
+  assert.strictEqual(S.trialEndLabel({ endDate: '2027-01-29' }), 'Friday 29 January');
+  assert.strictEqual(S.trialEndLabel({}), '');
+});
