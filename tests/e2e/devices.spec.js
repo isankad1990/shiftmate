@@ -177,6 +177,7 @@ test('with no Wi-Fi the admin door cannot be opened, but a manager PIN still wor
     for (const digit of '0420') await page.click(`.key[data-key="${digit}"]`);
     await page.waitForSelector('#screen-manager:not([hidden])');
     await expect(page.locator('#manager-status')).toContainText('No Wi-Fi');
+    await expect(page.locator('#manager-details dt:text-is("Registered as") + dd')).toHaveText('D1');
     // and Sync now is still there, so anything waiting can go the moment Wi-Fi returns
     await expect(page.locator('#manager-sync')).toBeEnabled();
   });

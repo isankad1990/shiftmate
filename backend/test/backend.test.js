@@ -1171,3 +1171,105 @@ test('weeksDue and updateDue do not take a trial at all', () => {
   assert.strictEqual(SM.weeksDue.length, 3);
   assert.strictEqual(SM.updateDue.length, 4);
 });
+
+// ========================================= a revoke must survive a sync that is in flight
+// Isanka, 1 Jan 2027. route_ reads the device row BEFORE opEvents_ takes the script lock. The old
+// touchDevice_ was handed that row and wrote it back WHOLE, so a *Remove a device…* landing in
+// between was overwritten and the revoke silently undone - the stolen-tablet runbook would have
+// failed without saying so.
+
+const REVOKED_AT = '2027-01-01T03:00:00.000Z';
+
+test('a revoke that lands while a sync is in flight is not undone', () => {
+  // what route_ read, a moment before the lock: the device is still active
+  const asRead = tablet({ id: 'D1', tokenHash: 'abc', pending: 2, appVersion: '1.2.0-rc1' });
+  // what the registry holds by the time the lock is taken: the admin has revoked it
+  const stored = [tablet({ id: 'D1', tokenHash: 'abc', pending: 2, appVersion: '1.2.0-rc1',
+                           revokedAt: REVOKED_AT })];
+
+  // touchDevice_ re-reads and patches; it is given the ID, so it cannot write the stale row
+  const patch = SM.touchDevicePatch(stored, 'D1', { version: '1.2.0-rc2', pending: 0 }, 'NOW');
+  assert.strictEqual(patch.device, null, 'nothing to update: the device is gone');
+  assert.strictEqual(patch.reason, 'REVOKED');
+  deepEq(patch.devices, plain(stored), 'and the registry is left exactly as it was');
+  assert.strictEqual(patch.devices[0].revokedAt, REVOKED_AT);
+
+  // the old way, for contrast: writing back the row route_ was holding wipes the revoke
+  const stale = Object.assign({}, asRead, { lastSeenAt: 'NOW' });
+  const clobbered = stored.map(function (d) { return d.id === stale.id ? stale : d; });
+  assert.strictEqual(clobbered[0].revokedAt, null,
+    'which is the bug touchDevicePatch exists to make impossible');
+});
+
+test('an ordinary heartbeat writes three fields and leaves the rest of the row alone', () => {
+  const before = tablet({ id: 'D1', tokenHash: 'abc', name: 'Front counter', empId: null,
+                          createdAt: '2026-12-30T00:00:00.000Z', lastSeenAt: 'OLD',
+                          appVersion: '1.2.0-rc1', pending: 2, legacy: false });
+  const patch = SM.touchDevicePatch([before], 'D1', { version: '1.2.0-rc2', pending: 0 }, 'NOW');
+  deepEq(patch.devices[0], {
+    id: 'D1', kind: 'shop_tablet', name: 'Front counter', tokenHash: 'abc', empId: null,
+    createdAt: '2026-12-30T00:00:00.000Z', lastSeenAt: 'NOW', appVersion: '1.2.0-rc2',
+    revokedAt: null, legacy: false, pending: 0,
+  });
+  // the token hash, the name, the kind and when it was connected are never rewritten by a heartbeat
+  assert.strictEqual(patch.devices[0].tokenHash, before.tokenHash);
+  assert.strictEqual(patch.devices[0].createdAt, before.createdAt);
+});
+
+test('a request with no status moves only Last seen - not the waiting count', () => {
+  // a bootstrap carries no status, and zeroing `pending` there would make Replace shop tablet
+  // promise that a tablet with taps still on it has nothing to lose
+  const patch = SM.touchDevicePatch([tablet({ id: 'D1', pending: 3, appVersion: '1.2.0-rc1' })],
+                                    'D1', {}, 'NOW');
+  assert.strictEqual(patch.devices[0].pending, 3);
+  assert.strictEqual(patch.devices[0].appVersion, '1.2.0-rc1');
+  assert.strictEqual(patch.devices[0].lastSeenAt, 'NOW');
+});
+
+test('the patch never mutates the list it was given', () => {
+  // Code.gs re-reads, patches and writes under the lock; if the patch mutated in place, a caller
+  // that decided not to write would have changed the registry anyway
+  const original = [tablet({ id: 'D1', lastSeenAt: 'OLD', pending: 1 })];
+  const snapshot = plain(original);
+  SM.touchDevicePatch(original, 'D1', { version: 'x', pending: 9 }, 'NOW');
+  deepEq(original, snapshot);
+});
+
+test('a device that is not in the registry at all reads as an unknown token', () => {
+  const patch = SM.touchDevicePatch([tablet({ id: 'D1' })], 'D9', {}, 'NOW');
+  assert.strictEqual(patch.device, null);
+  assert.strictEqual(patch.reason, 'BAD_TOKEN');
+  // the registry was cleared and re-made, or this is a token from another Sheet: either way the
+  // app is told to connect again rather than being left guessing
+  assert.strictEqual(SM.touchDevicePatch([], 'D1', {}, 'NOW').reason, 'BAD_TOKEN');
+  assert.strictEqual(SM.touchDevicePatch(null, 'D1', {}, 'NOW').reason, 'BAD_TOKEN');
+});
+
+test('every read-modify-write of a script property is inside the script lock', () => {
+  // A script property is read, changed and written back whole, so two overlapping requests lose one
+  // of the two changes. For DEVICES that cost a revoke; PIN_LOCKS would lose a wrong-PIN attempt
+  // (weakening the 3-strike lockout), RATE a wrong pairing key, REQ_SEEN a requestId (so a retried
+  // write would run twice). Rather than trust that they are all wrapped, read the source.
+  const src = fs.readFileSync(path.join(__dirname, '..', 'Code.gs'), 'utf8');
+
+  // the only two places that may take a lock are the helpers themselves
+  const rawLocks = src.split('\n').filter(function (line) {
+    return /LockService\.getScriptLock\(\)/.test(line) && !/^ \*/.test(line);
+  });
+  assert.strictEqual(rawLocks.length, 2, 'withLock_ and withTryLock_ are the only lock sites');
+
+  // and every setter of a shared property is called from inside one of them
+  ['setDevices_', 'setJsonProp_'].forEach(function (setter) {
+    const re = new RegExp('^\\s*(?:var \\w+ = )?' + setter + '\\(', 'gm');
+    let match;
+    while ((match = re.exec(src)) !== null) {
+      // walk back to the nearest function declaration and check the path to it holds the lock
+      const before = src.slice(0, match.index);
+      const fnStart = before.lastIndexOf('\nfunction ');
+      const body = src.slice(fnStart, match.index);
+      const name = /\nfunction (\w+)/.exec(src.slice(fnStart)) || [null, '?'];
+      assert.ok(/withLock_\(|withTryLock_\(/.test(body),
+        `${setter} at ${name[1]} must be called under the script lock`);
+    }
+  });
+});

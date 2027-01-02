@@ -409,6 +409,40 @@ var SM = (function () {
     return { ok: true, empId: empId || null };
   }
 
+  /**
+   * Record that a device has been heard from, as a NEW registry list — `lastSeenAt`, and the app
+   * version and waiting count when a status came with the request. Nothing else is touched.
+   *
+   * It takes the device's **id**, not a device object, on purpose. The old code passed the row that
+   * `route_` had read before taking the script lock, and wrote it back whole; a *Remove a device…*
+   * landing in between was overwritten by that stale copy and the revoke was silently undone — the
+   * stolen-tablet runbook would have failed without saying so (Isanka, 1 Jan 2027). Taking an id
+   * forces the caller to re-read the row inside the lock, and there is no way to write a whole
+   * object from outside.
+   *
+   * A **revoked row is never written to again**: it answers `REVOKED` and nothing changes, so a
+   * revoke cannot be undone by a sync that was already in flight.
+   */
+  function touchDevicePatch(devices, deviceId, status, nowIso) {
+    var list = (devices || []).slice();
+    var at = -1;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].id === deviceId) at = i;
+    }
+    if (at < 0) return { devices: list, device: null, reason: 'BAD_TOKEN' };
+    if (list[at].revokedAt) return { devices: list, device: null, reason: 'REVOKED' };
+
+    var next = {};
+    Object.keys(list[at]).forEach(function (k) { next[k] = list[at][k]; });
+    next.lastSeenAt = nowIso;
+    if (status && (status.version !== undefined || status.pending !== undefined)) {
+      next.appVersion = String(status.version || next.appVersion || '');
+      next.pending = Number(status.pending) || 0;
+    }
+    list[at] = next;
+    return { devices: list, device: next, reason: null };
+  }
+
   /** Rows for the Sheet's Devices tab — a rendered view; the script property is the truth. */
   function renderDevices(devices, now) {
     return (devices || []).map(function (d) {
@@ -865,7 +899,7 @@ var SM = (function () {
     newDeviceToken: newDeviceToken, hashToken: hashToken,
     activeDevices: activeDevices, nextDeviceId: nextDeviceId, findDevice: findDevice,
     canRegisterTablet: canRegisterTablet, canRegisterManagerDevice: canRegisterManagerDevice,
-    renderDevices: renderDevices,
+    renderDevices: renderDevices, touchDevicePatch: touchDevicePatch,
     tabletStatusRow: tabletStatusRow, staleStatusRows: staleStatusRows,
     offlineAlertRows: offlineAlertRows,
     shopInstant: shopInstant, daysBetween: daysBetween,

@@ -604,6 +604,61 @@ Found by Isanka with backend v6 deployed and the tablet still on `1.0.0-rc3`.
   only on Chromium.
 
 
+## Fixes from the emulator (M6a, 1.2.0-rc2, 1 Jan 2027)
+
+- **A revoke could be silently undone, and that is why `touchDevice_` takes an id.** *(Isanka,
+  found by reading the code after M6a went out.)* `route_` reads the device row before `opEvents_`
+  takes the script lock; the old `touchDevice_` was handed that row and wrote it back **whole**, so a
+  *Remove a device…* landing in between was overwritten and the revoke lost — the stolen-tablet
+  runbook would have failed without saying so. It now takes the device **id**, re-reads the row
+  inside the lock, writes only `lastSeenAt` / `appVersion` / `pending`, and **never writes to a
+  revoked row at all**. `opEvents_` re-checks first, so a revoked tablet is told `REVOKED` instead
+  of having its taps quietly stored. `SM.touchDevicePatch` is pure; the test interleaves a revoke
+  between the two reads and also shows the old way wiping it, so it has teeth.
+- **Every read-modify-write of a script property is inside the script lock, and a test reads the
+  source to check.** They are all read-change-write-the-whole-value, so two overlapping requests
+  lose one of the two changes: `DEVICES` cost a revoke, `PIN_LOCKS` would lose a wrong-PIN attempt
+  (weakening the 3-strike lockout), `RATE` a wrong pairing key, `REQ_SEEN` a requestId (so a retried
+  write would run twice). `removeDevice`, `setDeviceLimit`, `changePairingKey` and the trial menu
+  items took no lock at all before this.
+- **One re-entrant lock helper, not `LockService.getScriptLock()` scattered about.**
+  `getScriptLock()` hands back a new Lock object each time and the lock belongs to the execution, so
+  a second `waitLock` inside one request would block on itself. `withLock_` counts its own depth, and
+  `withTryLock_` keeps `tick()`'s give-up behaviour (a 15-minute timer would rather skip than queue).
+  A test asserts those two are the only places that take a lock.
+- **The manager card: a few rows at full size, the technical facts in a compact Details grid.**
+  *(Isanka, 1 Jan 2027 — on the real emulator, not at 1280x800.)* Android's status and navigation
+  bars leave a Pixel Tablet nearer 680–720 CSS px, and rc2's test had measured the one size that
+  happened to fit. With M6a's Trial row the list scrolled, the overlay scrollbar was painted over the
+  right-aligned values ("Connecte", "Ye") and App version was out of sight. Connection, Last sync,
+  Waiting to send, Held for the licence, Oldest waiting and Trial stay full size; Staff list, Storage
+  protected, Works offline, Device name, This device is, Registered as and App version became a
+  two-column grid of small pairs — eleven facts in three short lines. Tested at 800, 720, 680 and a
+  phone.
+- **An overlay scrollbar takes no layout space, so the list reserves a 16 px gutter.** On Android the
+  scrollbar is drawn over the content while scrolling; `scrollbar-gutter: stable` alone would not
+  have saved the text. The test measures the gap between every value and the right edge of the
+  scrolling box and requires at least 12 px, which is the thing that actually went wrong rather than
+  a proxy for it.
+- **"Does it fit" and "is there room to grow" are different measurements.** The list is sized to its
+  content, so its own `clientHeight` equals its content height and says nothing about spare space —
+  the first version of the headroom test could never have passed. Room to grow is the gap between the
+  Details grid and the bottom of the card: three more rows at 800, two at 720, one at 680.
+- **The panel header says who is standing there.** *(Isanka, M6a.)* Signed in with a manager's PIN it
+  is "Manager / <shop name>"; opened with the pairing key it is "Admin / ShiftMate". The ShiftMate
+  admin does not work for the shop, so the shop's name has no business over their head.
+- **A phone number is not a number.** `0284…` typed into a plain cell becomes `284…` and the leading
+  zero is gone for good, so *Set up / repair* formats that one value cell as text (like the PIN
+  column) and `settings_()` reads the two contact rows as **displayed** rather than as stored. A
+  number already in the cell cannot be repaired by formatting — the digit is not there any more — so
+  `docs/DEPLOY.md` §4a says to retype it with a leading apostrophe.
+- **`controlled()` in the end-to-end tests reloads instead of waiting longer.** A worker that has
+  installed takes control at the next navigation, so a reload is what finishes the job; late in a
+  99-test run the first registration can take tens of seconds, which showed up as a random failure in
+  whichever service-worker test was unlucky. Waiting longer treats the symptom; reloading is also
+  what a real tablet does.
+
+
 ## Code and tests
 
 - **Plain scripts with a `module.exports` footer, like `Logic.gs`** — no framework, no build step,

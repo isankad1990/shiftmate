@@ -147,6 +147,13 @@ function setup() {
   var have = set.getRange(1, 1, set.getLastRow(), 1).getValues().map(function (r) { return r[0]; });
   defaults.forEach(function (d) { if (have.indexOf(d[0]) < 0) set.appendRow(d); });
   set.setColumnWidths(1, 1, 220); set.setColumnWidths(2, 1, 300); set.setColumnWidths(3, 1, 420);
+  // A phone number is not a number: 0284… typed into a plain cell becomes 284…, and the leading
+  // zero is gone for good. Format that one value cell as text, like the PIN column on Employees.
+  // (A number already stored there cannot be repaired by formatting — the digit is not there any
+  // more — so docs/DEPLOY.md says to retype it with a leading apostrophe.)
+  var keys = set.getRange(1, 1, set.getLastRow(), 1).getValues().map(function (r) { return String(r[0]); });
+  var phoneRow = keys.indexOf('ShiftMate contact phone');
+  if (phoneRow >= 0) set.getRange(phoneRow + 1, 2).setNumberFormat('@');
 
   mk(T.rep, ['Week (Mon)', 'Version', 'Status', 'At', 'Sent to', 'Drive file', 'Error']);
   mk(T.aud, ['Changed at', 'event_id', 'Employee ID', 'Field', 'Old value', 'New value', 'Changed by']);
@@ -302,8 +309,10 @@ function changePairingKey() {
     ui.ButtonSet.YES_NO);
   if (answer !== ui.Button.YES) return;
   var key = SM.newPairingKey(Math.random);
-  setProp_('PAIRING_KEY', key);
-  setProp_('PIN_SALT', SM.newPinSalt(Utilities.getUuid, sha256Bytes_));
+  withLock_(function () {
+    setProp_('PAIRING_KEY', key);
+    setProp_('PIN_SALT', SM.newPinSalt(Utilities.getUuid, sha256Bytes_));
+  });
   ui.alert('New pairing key\n\n' + key +
     '\n\nGo to each device now and connect it again with this key. ' +
     'Do not email it, paste it into a chat, or leave it in a screenshot.\n\n' +
@@ -358,7 +367,7 @@ function setTrialEnd() {
     'Managers will see the date and the days left; staff see nothing until it locks.',
     ui.ButtonSet.YES_NO);
   if (answer !== ui.Button.YES) return;
-  setProp_('TRIAL_END', status.endDate);
+  withLock_(function () { setProp_('TRIAL_END', status.endDate); });
   var contact = settings_().contact;
   ui.alert('Trial end date set: ' + label + '.\n\n' +
     (contact.email || contact.phone
@@ -381,7 +390,7 @@ function clearTrialEnd() {
     'Any device that has locked itself unlocks at its next staff-list refresh, and anything it has ' +
     'been holding back is sent then.', ui.ButtonSet.YES_NO);
   if (answer !== ui.Button.YES) return;
-  props_().deleteProperty('TRIAL_END');
+  withLock_(function () { props_().deleteProperty('TRIAL_END'); });
   ui.alert('Trial cleared. This shop now has no limit.');
 }
 
@@ -439,9 +448,20 @@ function removeDevice() {
     ui.alert(found.id + ' (' + found.name + ') was already removed.');
     return;
   }
-  found.revokedAt = new Date().toISOString();
-  saveDevice_(found);
-  renderDevicesTab_();
+  // under the lock, and re-read there: a sync in flight must not write this row back as it was
+  var removed = withLock_(function () {
+    var fresh = devices_(), row = null;
+    fresh.forEach(function (d) { if (String(d.id).toUpperCase() === id) row = d; });
+    if (!row || row.revokedAt) return null;
+    row.revokedAt = new Date().toISOString();
+    setDevices_(fresh);
+    renderDevicesTab_();
+    return row;
+  });
+  if (!removed) {
+    ui.alert(found.id + ' (' + found.name + ') is already removed.');
+    return;
+  }
   ui.alert('Removed ' + found.id + ' — ' + found.name + '.\n\n' +
     (found.kind === 'shop_tablet'
       ? 'This shop now has no shop tablet. Connect one with the pairing key.'
@@ -462,9 +482,60 @@ function setDeviceLimit() {
     ui.alert('That is not a whole number of devices. Nothing was changed.');
     return;
   }
-  setProp_('MANAGER_DEVICE_LIMIT', n);
+  withLock_(function () { setProp_('MANAGER_DEVICE_LIMIT', n); });
   ui.alert('Manager device limit is now ' + n + '.' +
     (n < inUse ? '\n\nThis shop already has ' + inUse + ' connected. None is cut off — but no more can be added until some are removed.' : ''));
+}
+
+// ====================================================================== the script lock
+/**
+ * Run `fn` with the script lock held. Re-entrant, so a function that needs the lock can be called
+ * from one that already has it without a second waitLock (which would block on itself: getScriptLock
+ * hands back a new Lock object each time, and the lock belongs to the execution).
+ *
+ * EVERY read-modify-write of a script property goes through this. They are all
+ * read-then-write-the-whole-value, so two requests overlapping lose one of the two changes - and for
+ * DEVICES that cost a revoke: a sync in flight wrote back the row it had read before the lock and
+ * quietly undid a *Remove a device…* (Isanka, 1 Jan 2027). The same shape was in PIN_LOCKS (a lost
+ * wrong-PIN attempt weakens the 3-strike lockout), RATE (likewise the pairing-key freeze) and
+ * REQ_SEEN (a lost requestId means a retried write runs twice).
+ */
+var LOCK_DEPTH_ = 0;
+function withLock_(fn) {
+  if (LOCK_DEPTH_ > 0) {
+    LOCK_DEPTH_++;
+    try { return fn(); } finally { LOCK_DEPTH_--; }
+  }
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  LOCK_DEPTH_ = 1;
+  try {
+    return fn();
+  } finally {
+    LOCK_DEPTH_ = 0;
+    lock.releaseLock();
+  }
+}
+
+/**
+ * The same, but a pass that cannot get the lock in `ms` gives up instead of queueing — which is what
+ * a 15-minute timer wants: there will be another one along shortly, and two overlapping report runs
+ * would be worse than a skipped one. Returns `skipped` when it did not run.
+ */
+function withTryLock_(ms, fn) {
+  if (LOCK_DEPTH_ > 0) {
+    LOCK_DEPTH_++;
+    try { return fn(); } finally { LOCK_DEPTH_--; }
+  }
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(ms)) return 'skipped';
+  LOCK_DEPTH_ = 1;
+  try {
+    return fn();
+  } finally {
+    LOCK_DEPTH_ = 0;
+    lock.releaseLock();
+  }
 }
 
 // ====================================================================== script properties
@@ -488,16 +559,24 @@ function strictManagerPins_() { return prop_('MANAGER_PIN_STRICT') === 'true'; }
 function managerDeviceLimit_() { return Number(prop_('MANAGER_DEVICE_LIMIT')) || 5; }
 function legacyPostsOn_() { return (prop_('LEGACY_KEY_POSTS') || 'on') !== 'off'; }
 
-/** Save a device row by id, replacing it in place. */
+/**
+ * Save a device row by id, replacing it in place, under the lock.
+ *
+ * Only for a row built INSIDE the lock (connecting, claiming, revoking). To record that a device has
+ * been heard from, use touchDevice_, which re-reads and patches three fields - writing a whole row
+ * that was read earlier is how a revoke got lost.
+ */
 function saveDevice_(dev) {
-  var list = devices_();
-  var found = false;
-  for (var i = 0; i < list.length; i++) {
-    if (list[i].id === dev.id) { list[i] = dev; found = true; }
-  }
-  if (!found) list.push(dev);
-  setDevices_(list);
-  return dev;
+  return withLock_(function () {
+    var list = devices_();
+    var found = false;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === dev.id) { list[i] = dev; found = true; }
+    }
+    if (!found) list.push(dev);
+    setDevices_(list);
+    return dev;
+  });
 }
 
 // ====================================================================== helpers
@@ -548,10 +627,25 @@ function done_(op, data, requestId) {
                  requestId: requestId || null, data: data || {} });
 }
 
+/**
+ * The Settings tab as plain values — except the two ShiftMate contact rows, which are read as they
+ * are DISPLAYED.
+ *
+ * A phone number typed as 0284… is a number to Sheets, and a number has no leading zero: the cell
+ * then holds 284… and that is what a locked tablet would have shown the shop (Isanka, 1 Jan 2027).
+ * The display value is what a person sees in the cell, so that is what gets sent. *Set up / repair*
+ * also formats the cell as plain text, which stops it happening to anything typed from then on.
+ */
 function settings_() {
-  var rows = sheet_(T.set).getDataRange().getValues();
+  var rg = sheet_(T.set).getDataRange();
+  var rows = rg.getValues();
+  var shown = rg.getDisplayValues();
   var s = {};
-  rows.slice(1).forEach(function (r) { s[r[0]] = r[1]; });
+  var d = {};
+  rows.slice(1).forEach(function (r, i) {
+    s[r[0]] = r[1];
+    d[r[0]] = shown[i + 1][1];
+  });
   return {
     shopName: String(s['Shop name'] || 'Shop'),
     emails: String(s['Report email(s)'] || '').split(',').map(function (x) { return x.trim(); }).filter(String),
@@ -560,8 +654,8 @@ function settings_() {
     // what a locked device shows a stranded shop assistant: deliberately NOT Report email(s),
     // which is where the weekly report goes (the ShiftMate admin account)
     contact: { name: 'ShiftMate',
-               email: String(s['ShiftMate contact email'] || '').trim(),
-               phone: String(s['ShiftMate contact phone'] || '').trim() },
+               email: String(d['ShiftMate contact email'] || '').trim(),
+               phone: String(d['ShiftMate contact phone'] || '').trim() },
   };
 }
 
@@ -750,7 +844,8 @@ function route_(body) {
 
   if (op === 'health') return done_(op, { shopName: settings_().shopName });
   if (op === 'bootstrap') {
-    touchDevice_(device, body.status || {});
+    // the row may have been revoked since it was read a few lines ago; touchDevice_ re-reads it
+    if (!touchDevice_(device.id, body.status || {})) return fail_(op, 'REVOKED');
     return json_(bootstrapData_(pinSalt_(), SM.ALGO_SALT, { device: device }));
   }
   if (op === 'events') return opEvents_(body, device);
@@ -760,16 +855,22 @@ function route_(body) {
   return fail_(op, 'BAD_OP');
 }
 
-/** Wrong pairing keys feed the rate counter; a right one clears it. */
+/**
+ * Wrong pairing keys feed the rate counter; a right one clears it. Under the lock: two wrong keys
+ * arriving together must both count, or the freeze can be walked past in pairs.
+ */
 function noteKeyAttempt_(ok) {
-  var state = jsonProp_('RATE', {});
-  if (ok) {
-    setJsonProp_('RATE', SM.rateClear(state, 'pairing'));
-    return;
-  }
-  var next = SM.rateFail(state, 'pairing', Date.now());
-  setJsonProp_('RATE', next.state);
-  if (next.justFroze) alertFrozen_('pairing key', next.until);
+  var froze = withLock_(function () {
+    var state = jsonProp_('RATE', {});
+    if (ok) {
+      setJsonProp_('RATE', SM.rateClear(state, 'pairing'));
+      return null;
+    }
+    var next = SM.rateFail(state, 'pairing', Date.now());
+    setJsonProp_('RATE', next.state);
+    return next.justFroze ? next.until : null;
+  });
+  if (froze) alertFrozen_('pairing key', froze);    // the email is sent outside the lock
 }
 
 function alertFrozen_(what, until) {
@@ -788,18 +889,22 @@ function alertFrozen_(what, until) {
  * only decides whether its keypad takes more digits (docs/M6-PLAN.md §2.5).
  */
 function checkPin_(empId, pin) {
-  var now = Date.now();
-  var locks = SM.pruneLocks(jsonProp_('PIN_LOCKS', {}), now);
   var id = String(empId || '').trim();
-  if (SM.isLocked(locks, id, now)) {
-    return { ok: false, error: 'PIN_LOCKED', extra: { lockedForMs: SM.lockedMsLeft(locks, id, now) } };
-  }
-  var result = SM.verifyPin(employee_(id), pin, strictManagerPins_());
-  var attempt = SM.registerAttempt(locks, id, now, result.ok);
-  setJsonProp_('PIN_LOCKS', attempt.locks);
-  if (result.ok) return { ok: true, manager: result.manager };
-  if (attempt.locked) return { ok: false, error: 'PIN_LOCKED', extra: { lockedForMs: attempt.lockedMsLeft } };
-  return { ok: false, error: result.error || 'BAD_PIN', extra: { triesLeft: attempt.triesLeft } };
+  var emp = employee_(id);                          // read the Sheet before taking the lock
+  var strict = strictManagerPins_();
+  return withLock_(function () {
+    var now = Date.now();
+    var locks = SM.pruneLocks(jsonProp_('PIN_LOCKS', {}), now);
+    if (SM.isLocked(locks, id, now)) {
+      return { ok: false, error: 'PIN_LOCKED', extra: { lockedForMs: SM.lockedMsLeft(locks, id, now) } };
+    }
+    var result = SM.verifyPin(emp, pin, strict);
+    var attempt = SM.registerAttempt(locks, id, now, result.ok);
+    setJsonProp_('PIN_LOCKS', attempt.locks);
+    if (result.ok) return { ok: true, manager: result.manager };
+    if (attempt.locked) return { ok: false, error: 'PIN_LOCKED', extra: { lockedForMs: attempt.lockedMsLeft } };
+    return { ok: false, error: result.error || 'BAD_PIN', extra: { triesLeft: attempt.triesLeft } };
+  });
 }
 
 function opManagerSignIn_(auth) {
@@ -817,9 +922,7 @@ function opManagerSignIn_(auth) {
  *                  created, so our own upgrade cannot trip the one-tablet rule (§2.7).
  */
 function opConnect_(op, body) {
-  var lock = LockService.getScriptLock();
-  lock.waitLock(20000);
-  try {
+  return withLock_(function () {
     var list = devices_();
     var name = String((body.payload && body.payload.deviceName) || body.device || 'Shop tablet').trim();
     var legacyRow = null;
@@ -845,9 +948,7 @@ function opConnect_(op, body) {
     renderDevicesTab_();
     return remember_(op, body.requestId, { token: row.token, deviceId: row.device.id,
                                            deviceKind: 'shop_tablet', claimed: false });
-  } finally {
-    lock.releaseLock();
-  }
+  });
 }
 
 /**
@@ -864,24 +965,28 @@ function issueToken_(device) {
 /** Answer a write, and remember the answer against its requestId so a retry repeats it. */
 function remember_(op, requestId, data) {
   var reply = { ok: true, op: op, serverTime: new Date().toISOString(), requestId: requestId || null, data: data };
-  if (requestId) setJsonProp_('REQ_SEEN', SM.rememberRequest(jsonProp_('REQ_SEEN', {}), requestId, reply, Date.now()));
+  if (requestId) {
+    withLock_(function () {
+      setJsonProp_('REQ_SEEN', SM.rememberRequest(jsonProp_('REQ_SEEN', {}), requestId, reply, Date.now()));
+    });
+  }
   return json_(reply);
 }
 
 // ---------------------------------------------------------------------- taps
 function opEvents_(body, device) {
-  var lock = LockService.getScriptLock();
-  lock.waitLock(20000);
-  try {
+  return withLock_(function () {
+    // Re-check the registry now that the lock is held: `device` was read before it, and a
+    // *Remove a device…* in between means this tablet is no longer allowed to write. Doing it
+    // first also means a revoked tablet is told so instead of having its taps quietly stored.
+    var fresh = touchDevice_(device.id, body.status || {});
+    if (!fresh) return fail_('events', 'REVOKED');
     var status = trial_();
-    var stored = storeEvents_(body.events, device.name || body.device || 'Shop tablet', status.endsAt);
-    touchDevice_(device, body.status || {});
-    heartbeat_(device.name || 'Shop tablet', body.status || {}, new Date(), device);
+    var stored = storeEvents_(body.events, fresh.name || body.device || 'Shop tablet', status.endsAt);
+    heartbeat_(fresh.name || 'Shop tablet', body.status || {}, new Date(), fresh);
     return done_('events', { accepted: stored.accepted, deferred: stored.deferred,
                              inserted: stored.inserted, trial: trialPayload_() });
-  } finally {
-    lock.releaseLock();
-  }
+  });
 }
 
 /**
@@ -893,20 +998,16 @@ function legacyPost_(body) {
   if (!keyOk_(body.key)) return json_({ ok: false, error: 'bad key' });
   if (!legacyPostsOn_()) return json_({ ok: false, error: 'bad key' });
   configure_();
-  var lock = LockService.getScriptLock();
-  lock.waitLock(20000);
-  try {
+  return withLock_(function () {
     var name = String(body.device || 'Shop tablet');
     var legacyDevice = adoptLegacyTablet_(name);
     // an rc3 tablet does not know about `deferred` and will keep re-sending a tap the trial does
     // not cover. That is at-least-once working as designed: nothing is lost, nothing is stored.
     var stored = storeEvents_(body.events, name, trial_().endsAt);
-    touchDevice_(legacyDevice, body.status || {});
+    if (legacyDevice) touchDevice_(legacyDevice.id, body.status || {});
     heartbeat_(name, body.status || {}, new Date(), legacyDevice);
     return json_({ ok: true, accepted: stored.accepted, inserted: stored.inserted });
-  } finally {
-    lock.releaseLock();
-  }
+  });
 }
 
 /** The registry row for a tablet that has no token yet. Made once, then reused. */
@@ -964,21 +1065,27 @@ function storeEvents_(events, deviceName, endsAt) {
 }
 
 /**
- * Keep the registry's own view of a device fresh: when it was last heard from, and what it holds.
+ * Record that a device has been heard from: its id, NOT the row `route_` read earlier.
  *
- * `pending` and the app version are only touched when a status really came with the request. A
- * bootstrap carries none, and zeroing the count there would make *Replace shop tablet* promise
- * that a tablet with taps still on it has nothing to lose.
+ * The row is re-read inside the lock and only lastSeenAt / appVersion / pending are written, so a
+ * *Remove a device…* that lands while a sync is in flight can no longer be overwritten by a stale
+ * copy. A revoked row is not written to at all — the answer is REVOKED and nothing changes.
+ *
+ * `pending` and the app version move only when a status really came with the request: a bootstrap
+ * carries none, and zeroing the count there would make *Replace shop tablet* promise that a tablet
+ * with taps still on it has nothing to lose.
+ *
+ * Returns the fresh row, or null if it has gone or been revoked.
  */
-function touchDevice_(device, st) {
-  if (!device) return;
-  device.lastSeenAt = new Date().toISOString();
-  if (st && (st.version !== undefined || st.pending !== undefined)) {
-    device.appVersion = String(st.version || device.appVersion || '');
-    device.pending = Number(st.pending) || 0;
-  }
-  saveDevice_(device);
-  renderDevicesTab_();              // the view is live, not menu-refreshed
+function touchDevice_(deviceId, st) {
+  if (!deviceId) return null;
+  return withLock_(function () {
+    var patch = SM.touchDevicePatch(devices_(), deviceId, st, new Date().toISOString());
+    if (!patch.device) return null;
+    setDevices_(patch.devices);
+    renderDevicesTab_();            // the view is live, not menu-refreshed
+    return patch.device;
+  });
 }
 
 /** Make sure a tab is at least `n` columns wide, for a Sheet repaired later than it was deployed. */
@@ -1026,9 +1133,11 @@ function heartbeat_(name, st, now, device) {
 function healTabletStatus_() {
   var sh = sheet_(T.tab);
   if (!sh) return 0;
-  var stale = SM.staleStatusRows(tabletStatusRows_(sh));
-  stale.forEach(function (r) { sh.deleteRow(r); });          // highest first: no index shifts
-  return stale.length;
+  return withLock_(function () {
+    var stale = SM.staleStatusRows(tabletStatusRows_(sh));
+    stale.forEach(function (r) { sh.deleteRow(r); });        // highest first: no index shifts
+    return stale.length;
+  });
 }
 
 // ====================================================================== manager edits
@@ -1055,9 +1164,7 @@ function onEditInstalled(e) {
   var who = (e.user && e.user.getEmail && e.user.getEmail()) || 'Manager';
   var now = new Date();
   var single = r.getNumRows() === 1 && r.getNumColumns() === 1;
-  var lock = LockService.getScriptLock();
-  lock.waitLock(20000);
-  try {
+  withLock_(function () {
     for (var row = r.getRow(); row < r.getRow() + r.getNumRows(); row++) {
       var rg = sh.getRange(row, 1, 1, LOG_HEAD.length);
       var vals = rg.getValues()[0];
@@ -1086,9 +1193,7 @@ function onEditInstalled(e) {
       var newV = single ? disp[c1 - 1] : '(several cells changed)';
       sheet_(T.aud).appendRow([now, id, String(vals[COL.emp - 1]), field, oldV, newV, who]);
     }
-  } finally {
-    lock.releaseLock();
-  }
+  });
 }
 
 /**
@@ -1102,17 +1207,13 @@ function serialAsTime_(n) {
 
 // ====================================================================== timer
 function tick() {
-  var lock = LockService.getScriptLock();
-  if (!lock.tryLock(5000)) return;
-  try {
+  withTryLock_(5000, function () {
     configure_();
     var now = new Date();
     weeklyReports_(now);
     updatedReports_(now);
     tabletCheck_(now);
-  } finally {
-    lock.releaseLock();
-  }
+  });
 }
 
 function ledger_() {

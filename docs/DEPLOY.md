@@ -369,6 +369,25 @@ Start the AVD (Pixel Tablet, API 36), rotate to **landscape**, and keep the Shee
 
 ---
 
+## 4a. Settings: the ShiftMate contact rows (M6a)
+
+**ShiftMate contact email** and **ShiftMate contact phone** are what a device shows the shop when the
+trial has ended. Fill both in before setting a trial date — *Set trial end date…* warns if they are
+empty, but a warning does not help a stranded shop assistant.
+
+**The phone number must be text, not a number.** Typed into a plain cell, `0284 555 010` is read as a
+number and the leading zero is dropped — the cell then holds `284555010`, and that is what a locked
+tablet would show. *Set up / repair* formats that one value cell as text, so anything typed from then
+on keeps its zero.
+
+> **If the cell already holds a number**, formatting it afterwards will not bring the zero back: the
+> digit is gone. Retype the number with a **leading apostrophe** — `'0284 555 010` — which tells
+> Sheets to store it as text. The apostrophe is not part of the value and is not shown in the cell.
+> Check it on the Settings tab: the number should sit on the **left** of the cell (text) rather than
+> the right (number).
+
+---
+
 ## 5. If the pairing key has to be changed
 
 Only when it has leaked (typed into a chat, emailed, photographed) or a tablet has been lost.
@@ -460,6 +479,7 @@ The plain health check (`GET ?key=…`) keeps working either way, because *Set w
 | The tablet keeps the old version after a deploy | §3b: `cache-control: no-cache` on `sw.js` and `js/version.js` — and did `APP_VERSION` change? |
 | "Could not reach that link" during setup | The link must start `https://script.google.com/macros/s/` and end `/exec` — not `/dev`, not the Sheet URL. |
 | A clock warning on the Manager panel | The emulator's date/time is wrong. Fix it in Android settings, or taps are recorded at the wrong time. |
+| A locked tablet shows a phone number with no leading zero | §4a — the cell held a number. Retype it with a leading apostrophe and run *Set up / repair* so it stays text. |
 | A tap is on the tablet but not in the Sheet | Manager panel → Waiting to send / Oldest waiting, then **Sync now**. Nothing is lost: it waits in the outbox. |
 | "This shop already has a shop tablet" when connecting | The licence is one shop tablet per Sheet. The message names the one holding the slot and what it still has waiting; remove it with **ShiftMate › Devices › Remove a device…** only once you are sure those taps are either synced or lost on purpose. |
 | "ShiftMate removed this device" on the tablet | Its token was revoked in **Devices**. Connect it again (Manager › Change connection). It kept every tap it was holding. |

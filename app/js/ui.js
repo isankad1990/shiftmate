@@ -421,7 +421,9 @@ var SMUi = (function () {
       if (attempt.ok) {
         setError('');
         if (mode === 'staff') openDay(empId);
-        else SMManager.openPanel();
+        // the pairing key is the ShiftMate admin, not one of the shop's managers: the panel's
+        // header says so, because the two are different people with different jobs
+        else SMManager.openPanel({ admin: mode === 'pairing' });
         return;
       }
       $('keypad').toggleAttribute('inert', false);

@@ -61,16 +61,27 @@ async function connect(page) {
 }
 
 /**
- * Wait until this page is being served by the service worker.
+ * Wait until this page is being served by the service worker — reloading if it is taking its time.
  *
- * 40 seconds, not 15: installing a worker and precaching the shell is slow when the whole suite is
- * running on one worker, and a timeout here used to surface as a random failure in whichever
- * service-worker test happened to be unlucky (three different ones across three runs while M6a was
- * being built). Nothing here is waiting for the app to decide something - only for Chromium.
+ * A worker that has installed takes control at the next navigation, so a reload is the thing that
+ * actually finishes the job; waiting longer only waits longer. That matters because the whole suite
+ * runs in one Chromium on one worker, and late in a run the first registration can take tens of
+ * seconds — which used to surface as a random failure in whichever service-worker test was unlucky
+ * (a different one in each of three runs while M6a was being built). A real tablet reloads too.
  */
-const controlled = (page) =>
-  expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller),
-    { timeout: 40000 }).toBe(true);
+async function controlled(page) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller),
+        { timeout: 10000, intervals: [100, 250, 500] }).toBe(true);
+      return;
+    } catch (err) {
+      if (attempt === 2) throw err;
+      await page.reload();
+      await page.waitForSelector(h.READY);
+    }
+  }
+}
 
 /** What the service worker has put away, newest cache only. */
 const cachedUrls = (page) => page.evaluate(async () => {
@@ -107,7 +118,7 @@ test('the service worker installs and puts the whole app shell away', async ({ p
   await page.click('#use-pairing-key');
   for (const d of server.key) await page.click(`.key[data-key="${d}"]`);
   await page.waitForSelector('#screen-manager:not([hidden])');
-  await expect(page.locator('#manager-status dt:text-is("Works without Wi-Fi") + dd'))
+  await expect(page.locator('#manager-details dt:text-is("Works offline") + dd'))
     .toHaveText('Yes');
 });
 

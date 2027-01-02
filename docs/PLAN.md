@@ -121,7 +121,12 @@ licensing → **M6e** hand-over. One milestone at a time.
   reads the source of `tick` and friends.
 - Also: the sign-in screen's subtitle is the shop name, and "Use pairing key" is now
   **ShiftMate admin**.
-- **Done when:** 92 backend tests, 120 app unit tests and 92 Playwright tests pass (they do), and the
+- `1.2.0-rc2`, from the emulator run: a revoke can no longer be undone by a sync in flight (every
+  script-property read-modify-write is under one re-entrant lock helper, and `touchDevice_` takes an
+  id and patches three fields); the manager card is redesigned for a 680-tall screen with the
+  technical facts in a Details grid; the panel header says "Admin / ShiftMate" for the pairing-key
+  door; the ShiftMate contact phone keeps its leading zero.
+- **Done when:** 98 backend tests, 120 app unit tests and 99 Playwright tests pass (they do), and the
   trial is exercised on the emulator.
 
 ## M6-hand-over — the real tablet (unchanged from the original M6 list)

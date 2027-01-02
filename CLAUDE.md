@@ -53,10 +53,10 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
 - Do not change the API (`docs/API.md`) without updating both sides and the tests.
 
 ## Commands
-- Backend logic tests: `node --test backend/test/*.test.js`  (92 tests, all must pass)
+- Backend logic tests: `node --test backend/test/*.test.js`  (98 tests, all must pass)
 - App unit tests: `node --test tests/*.test.js`  (120 tests)
 - Report formula check (optional, needs LibreOffice recalc script): `RECALC_PY=/path/recalc.py python3 backend/test/validate_report_xlsx.py`
-- App end-to-end tests: `npx playwright test` (92 tests, Chromium, one worker) against the fake Apps Script in
+- App end-to-end tests: `npx playwright test` (99 tests, Chromium, one worker) against the fake Apps Script in
   `tests/e2e/fake-apps-script.js`, which mimics Apps Script's 302 redirect + CORS header and runs the real
   `backend/Logic.gs`. Put new tests in `tests/`.
 - Local run: `python3 -m http.server 8800 -d app` and open http://localhost:8800 (localhost is a secure context).
@@ -120,6 +120,16 @@ to the owner and saves a copy to Google Drive. **The tablet must keep working wi
   still open and Sync now still working. **48-hour offline grace**: out of touch with the Sheet, the
   tablet keeps recording past the end date and warns managers - the server still decides afterwards
   whether those taps count. Two Settings rows carry the ShiftMate contact shown on a locked screen.
+- **M6a verified on the real backend (v8) and 1.2.0-rc1 (1 Jan 2027):** the trial date, the confirm
+  wording and the panel's Trial row all read correctly on the emulator. Four fixes followed, in
+  `1.2.0-rc2`: (1) **a revoke could be silently undone** — `touchDevice_` wrote back the device row
+  `route_` had read before the lock, so a *Remove a device…* in between was overwritten; it now takes
+  an id, re-reads under the lock, patches three fields and never touches a revoked row, and EVERY
+  read-modify-write of a script property is inside one re-entrant lock helper; (2) the manager card
+  is redesigned — a few full-size rows plus a compact Details grid — and tested at 800/720/680 and a
+  phone, with a gutter so a scrollbar can never cover a value; (3) the panel header says "Admin /
+  ShiftMate" when the pairing key was used; (4) the ShiftMate contact phone is stored as text so a
+  leading zero survives.
 - **Next:** Isanka repastes `Logic.gs` + `Code.gs` (and `Report.gs` if it changed), deploys a new version,
   runs **ShiftMate › Set up / repair** (it adds the Devices tab, the two Tablet status columns, `PIN_SALT`
   and the pepper), re-drops `app/` on Netlify, then repeats `docs/DEPLOY.md` §3a/§3c and §4.8 — including

@@ -17,6 +17,9 @@ var SMManager = (function () {
 
   var busy = false;                 // a button is working: do not start another
   var changing = false;             // the setup screen was opened from "Change connection"
+  // how the panel was opened: the pairing key (the ShiftMate admin) or a manager's own PIN. It
+  // decides the header, because "Manager / Sunrise Café" is wrong when it is Isanka standing there.
+  var asAdmin = false;
 
   // ------------------------------------------------------------------ setup
   function openSetup(opts) {
@@ -161,7 +164,8 @@ var SMManager = (function () {
   }
 
   // ------------------------------------------------------------------ panel
-  function openPanel() {
+  function openPanel(opts) {
+    asAdmin = !!(opts && opts.admin);
     renderPanel();
     showResult('manager-result', null);
     SMUi.show('manager');
@@ -177,14 +181,36 @@ var SMManager = (function () {
     list.appendChild(dd);
   }
 
+  /**
+   * One fact in the Details grid: a small label/value pair, two to a line. The pair is wrapped in a
+   * div so the grid lays out pairs rather than alternating cells, which is what lets the label sit
+   * left and the value right inside one column.
+   */
+  function detail(list, label, value, tone) {
+    var wrap = document.createElement('div');
+    var dt = document.createElement('dt');
+    dt.textContent = label;
+    var dd = document.createElement('dd');
+    dd.textContent = value;
+    dd.title = value;                       // the value is ellipsised if it is long
+    if (tone) dd.className = 'is-' + tone;
+    wrap.appendChild(dt);
+    wrap.appendChild(dd);
+    list.appendChild(wrap);
+  }
+
   function renderPanel() {
     var data = SMUi.data;
     var now = new Date();
     var sync = data.sync || {};
     var offline = !navigator.onLine;
 
-    text('manager-shop', data.shopName || 'ShiftMate');
+    // the ShiftMate admin is not the shop's manager and does not work for the shop
+    text('manager-role', asAdmin ? 'Admin' : 'Manager');
+    text('manager-shop', asAdmin ? 'ShiftMate' : (data.shopName || 'ShiftMate'));
 
+    // The few things a manager actually watches, in full-size rows. Everything technical goes into
+    // the Details grid below, which is how the card fits a short screen with room for more rows.
     var list = $('manager-status');
     list.textContent = '';
     row(list, 'Connection',
@@ -200,17 +226,6 @@ var SMManager = (function () {
     row(list, 'Oldest waiting', data.oldest
       ? SMState.fmtTime(new Date(data.oldest)) + ' · ' + SMState.fmtAgo(data.oldest, now)
       : '—');
-    row(list, 'Storage protected', data.persisted ? 'Yes' : 'No', data.persisted ? 'good' : 'warn');
-    row(list, 'Works without Wi-Fi', data.offlineReady ? 'Yes' : 'Not yet',
-      data.offlineReady ? 'good' : 'warn');
-    row(list, 'Staff list updated', sync.lastBootstrapAt
-      ? SMState.fmtAgo(sync.lastBootstrapAt, now) : 'Not yet');
-    row(list, 'Device name', (data.device || '') || '—');
-    row(list, 'This device is', data.deviceKind === 'manager' ? 'A manager device' : 'The shop tablet');
-    // a tablet upgraded from 1.0.x until it has traded its saved key for a token (§2.7)
-    row(list, 'Connected as', data.conn && data.conn.token
-      ? 'ShiftMate device ' + (data.conn.deviceId || '?')
-      : 'Older setup — will register itself', data.conn && data.conn.token ? 'good' : 'warn');
     // managers see the date and the days left, not just a countdown (docs/M6-PLAN.md §14.2);
     // staff never see any of this
     var trial = data.trial || {};
@@ -219,7 +234,21 @@ var SMManager = (function () {
         SMState.trialDaysLabel(trial) + ' · ends ' + SMState.trialEndLabel(trial),
         trial.locked ? 'bad' : trial.lastWeek ? 'warn' : null);
     }
-    row(list, 'App version', APP_VERSION);
+
+    var details = $('manager-details');
+    details.textContent = '';
+    detail(details, 'Staff list', sync.lastBootstrapAt
+      ? SMState.fmtAgo(sync.lastBootstrapAt, now) : 'Not yet');
+    detail(details, 'Storage protected', data.persisted ? 'Yes' : 'No', data.persisted ? 'good' : 'warn');
+    detail(details, 'Works offline', data.offlineReady ? 'Yes' : 'Not yet',
+      data.offlineReady ? 'good' : 'warn');
+    detail(details, 'Device name', (data.device || '') || '—');
+    detail(details, 'This device is', data.deviceKind === 'manager' ? 'Manager device' : 'Shop tablet');
+    // a tablet upgraded from 1.0.x until it has traded its saved key for a token (§2.7)
+    detail(details, 'Registered as', data.conn && data.conn.token
+      ? (data.conn.deviceId || '?')
+      : 'not yet', data.conn && data.conn.token ? 'good' : 'warn');
+    detail(details, 'App version', APP_VERSION);
 
     // a wrong tablet clock writes wrong times and nothing else would catch it
     var drift = $('manager-drift');

@@ -77,7 +77,15 @@ amber (on break / no break) `#B45309` bg `#FEF3C7`, red (offline / problems) `#B
   notice for anyone who never clocked out on an earlier day. Closes itself after 60 s idle.
 - **No link to the Google Sheet** — tapping one would open Chrome and break out of Android app pinning. Plain text
   instead: "Staff, PINs and times are edited in the ShiftMate Google Sheet." (see `docs/DECISIONS.md`).
-- The **This tablet** card fits its rows at 1280x800 and scrolls inside itself (under the heading) if a
-  release ever adds more than fit; on a phone-sized manager device the two columns stack and the panel
-  scrolls instead. `tests/e2e/panel-fit.spec.js` holds it to that.
+- The **This tablet** card keeps the rows a manager watches (Connection, Last sync, Waiting to send,
+  Held for the licence, Oldest waiting, Trial) at full size and puts the technical facts (Staff list,
+  Storage protected, Works offline, Device name, This device is, Registered as, App version) into a
+  compact two-column **Details** grid beneath them. It fits with no scrolling at 1280x800, 720 and
+  680 — a Pixel Tablet has about 680–720 CSS px once Android's bars are taken off 800 — with room for
+  one to three more rows depending on the height; beyond that the list scrolls inside the card, with
+  a 16 px gutter so an overlay scrollbar can never be drawn over a value. On a phone-sized manager
+  device the columns stack and the details go one per line. `tests/e2e/panel-fit.spec.js` holds it to
+  all of that.
+- The panel header names **who signed in**: "Manager / <shop name>" for a manager's own PIN, and
+  "Admin / ShiftMate" when it was opened with the pairing key.
 - Request notification permission here (helps Chrome grant persistent storage); no notifications are sent.

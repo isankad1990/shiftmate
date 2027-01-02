@@ -13,6 +13,9 @@ test.beforeAll(async () => {
 test.afterAll(async () => { await server.stop(); });
 
 test.beforeEach(async ({ context }) => {
+  // the registry too: one shop tablet per shop, so a row left by the previous test would both
+  // refuse the next connect and shift every device id along
+  server.state.devices.length = 0;
   server.state.sheet.length = 0;
   server.state.today = h.seededToday();
   server.state.employees = h.STAFF.slice();
@@ -167,14 +170,18 @@ test('the panel shows what this tablet is doing, and names the Sheet without lin
     await h.connect(page, server, 'Counter tablet');
     await openPanel(page);
 
+    // the rows a manager watches are in the main list...
     const value = (label) => page.locator(`#manager-status dt:text-is("${label}") + dd`);
     await expect(value('Connection')).toHaveText('Connected');
     await expect(value('Waiting to send')).toHaveText('0');
     await expect(value('Oldest waiting')).toHaveText('—');
-    await expect(value('Device name')).toHaveText('Counter tablet');
-    await expect(value('App version')).not.toBeEmpty();
-    await expect(value('Storage protected')).toHaveText(/Yes|No/);
     await expect(value('Last sync')).not.toHaveText('Not synced yet');
+    // ...and the technical ones are in the Details grid below it, small and two to a line
+    const fact = (label) => page.locator(`#manager-details dt:text-is("${label}") + dd`);
+    await expect(fact('Device name')).toHaveText('Counter tablet');
+    await expect(fact('App version')).not.toBeEmpty();
+    await expect(fact('Storage protected')).toHaveText(/Yes|No/);
+    await expect(fact('Registered as')).toHaveText('D1');
 
     await expect(page.locator('#screen-manager')).toContainText(
       'Staff, PINs and times are edited in the ShiftMate Google Sheet.');
